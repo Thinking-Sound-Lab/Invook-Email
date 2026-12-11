@@ -184,13 +184,31 @@ export async function finalizeHistoricalLabelBatchActivity(
 
   const isFinalized =
     submission.status === "complete" || submission.status === "failed";
-  if (isFinalized && terminalBatchStates.has(submission.providerState ?? "")) {
+  const providerState = submission.providerState;
+  if (isFinalized && providerState && terminalBatchStates.has(providerState)) {
+    // The first attempt already applied results. Rebuild the next scope from
+    // the completed row instead of telling the Workflow the scan is done.
+    const completion = await finalizeThreadLabelBatchSubmission({
+      submissionId: submission.id,
+      providerState,
+      providerErrorCode: submission.lastError,
+      retryableFailure: false,
+      outputFileId: submission.outputFileId,
+      errorFileId: submission.errorFileId,
+      modelId: submission.modelId,
+      results: [],
+      failedThreadIds: [],
+    });
     await deleteThreadLabelBatchFiles({
       inputFileId: submission.inputFileId,
       outputFileId: submission.outputFileId,
       errorFileId: submission.errorFileId,
     });
-    return { status: "finalized", appliedThreadCount: 0, nextScope: null };
+    return {
+      status: "finalized",
+      appliedThreadCount: 0,
+      nextScope: completion.nextScope,
+    };
   }
 
   const batch = await readThreadLabelBatch({

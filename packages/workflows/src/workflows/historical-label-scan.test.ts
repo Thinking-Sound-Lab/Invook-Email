@@ -250,6 +250,46 @@ describe("historicalLabelScanWorkflow", () => {
     assert.equal(result.batchesCompleted, 0);
   });
 
+  test("a retried finalize that applied no threads still advances the scan", async () => {
+    const submittedScopes: Array<string | null> = [];
+
+    const result = await withWorker(
+      {
+        async submitHistoricalLabelBatchActivity(
+          input,
+        ): Promise<SubmitHistoricalLabelBatchOutcome> {
+          submittedScopes.push(input.threadIds?.[0] ?? null);
+          if (input.threadIds?.[0] === "thread-2") return { status: "exhausted" };
+          return {
+            status: "submitted",
+            submissionId: `submission-${submittedScopes.length}`,
+            providerBatchId: `batch-${submittedScopes.length}`,
+            requestCount: 10,
+          };
+        },
+        async finalizeHistoricalLabelBatchActivity(): Promise<FinalizeHistoricalLabelBatchOutcome> {
+          // An Activity retry after commit reports appliedThreadCount 0 but
+          // must still carry the next page; null would end the scan early.
+          return {
+            status: "finalized",
+            appliedThreadCount: 0,
+            nextScope: {
+              retryAttempt: 0,
+              threadIds: ["thread-2"],
+              continuations: [],
+              retryDelayMs: 0,
+            },
+          };
+        },
+      },
+      async (handle) => handle.result(),
+    );
+
+    assert.deepEqual(submittedScopes, [null, "thread-2"]);
+    assert.equal(result.status, "exhausted");
+    assert.equal(result.batchesCompleted, 1);
+  });
+
   test("a scan the Workflow cannot advance is closed as failed", async () => {
     const failures: FailHistoricalLabelScanInput[] = [];
 

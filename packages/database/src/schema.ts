@@ -940,7 +940,13 @@ export const threadLabelBatchSubmissions = pgTable(
     ),
     retryAttempt: integer("retry_attempt").notNull().default(0),
     continuations: jsonb("continuations")
-      .$type<Array<{ retryAttempt: number; threadIds: string[] }>>()
+      .$type<
+        Array<{
+          retryAttempt: number;
+          threadIds: string[];
+          retryDelayMs?: number;
+        }>
+      >()
       .notNull()
       .default([]),
     requestCount: integer("request_count").notNull(),
