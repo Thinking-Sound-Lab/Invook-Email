@@ -833,10 +833,9 @@ test(
           confidence: 85,
         })),
       );
-      assert.equal(
-        (await finish(context, batch.submissionId, [])).alreadyFinalized,
-        true,
-      );
+      const replayed = await finish(context, batch.submissionId, []);
+      assert.equal(replayed.alreadyFinalized, true);
+      assert.deepEqual(replayed.nextScope, completion.nextScope);
       const next = await claimBatch(
         context,
         request.scan.id,
@@ -858,6 +857,9 @@ test(
           confidence: 80,
         })),
       );
+      const lastReplay = await finish(context, next.submissionId, []);
+      assert.equal(lastReplay.alreadyFinalized, true);
+      assert.deepEqual(lastReplay.nextScope, finalization.nextScope);
       assert.deepEqual(await claim(context, request.scan.id, nextScope(finalization)), {
         status: "skipped",
         nextScope: null,
@@ -1075,6 +1077,12 @@ test(
           // written into a scheduled step.
           assert.equal(retryScope.retryDelayMs, 5 * 60 * 1_000 * 2 ** attempt);
           assert.equal(retryScope.retryAttempt, attempt + 1);
+          const replayed = await finish(context, batch.submissionId, [], {
+            providerState: "expired",
+            retryableFailure: true,
+          });
+          assert.equal(replayed.alreadyFinalized, true);
+          assert.deepEqual(replayed.nextScope, retryScope);
           scope = retryScope;
         } else assert.equal(completion.nextScope, null);
       }

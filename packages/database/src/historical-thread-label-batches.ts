@@ -65,6 +65,26 @@ type HistoricalScan = typeof historicalThreadLabelScans.$inferSelect;
 type Submission = typeof threadLabelBatchSubmissions.$inferSelect;
 export type ThreadLabelBatchContinuation = Submission["continuations"][number];
 
+/**
+ * Rebuilds the Workflow's next Batch from continuations persisted on the
+ * submission. A Temporal Activity retry after commit must report this same
+ * scope; `null` would end the scan while later pages are still owed.
+ */
+function nextScopeFromContinuations(
+  continuations: ThreadLabelBatchContinuation[],
+): HistoricalLabelScanBatchScope {
+  const [next, ...remaining] = continuations;
+  return {
+    retryAttempt: next?.retryAttempt ?? 0,
+    threadIds: next?.threadIds ?? null,
+    continuations: remaining.map(({ retryAttempt, threadIds }) => ({
+      retryAttempt,
+      threadIds,
+    })),
+    retryDelayMs: next?.retryDelayMs ?? 0,
+  };
+}
+
 export type ThreadLabelBatchCandidate = ThreadLabelBatchManifestEntry & {
   thread: {
     subject: string;
@@ -652,7 +672,13 @@ export async function finalizeThreadLabelBatchSubmission(
           updatedAt: new Date(),
         })
         .where(eq(threadLabelBatchSubmissions.id, submission.id));
-      return { alreadyFinalized: true, appliedCount: 0, nextScope: null };
+      return {
+        alreadyFinalized: true,
+        appliedCount: 0,
+        nextScope: current
+          ? nextScopeFromContinuations(submission.continuations)
+          : null,
+      };
     }
     const appliedThreadIds: string[] = [];
     const retryThreadIds: string[] = [];
@@ -810,6 +836,22 @@ export async function finalizeThreadLabelBatchSubmission(
             ? providerRetryDelayMs(submission.retryAttempt)
             : 0,
         };
+        // Persist the retry page on the completed row so an Activity retry
+        // after this commit can rebuild the same scope.
+        await transaction
+          .update(threadLabelBatchSubmissions)
+          .set({
+            continuations: [
+              {
+                retryAttempt: nextScope.retryAttempt,
+                threadIds: retryThreadIds,
+                retryDelayMs: nextScope.retryDelayMs,
+              },
+              ...submission.continuations,
+            ],
+            updatedAt: new Date(),
+          })
+          .where(eq(threadLabelBatchSubmissions.id, submission.id));
       } else {
         await transaction
           .update(historicalThreadLabelScans)
@@ -824,13 +866,7 @@ export async function finalizeThreadLabelBatchSubmission(
           .where(eq(historicalThreadLabelScans.id, current.scan.id));
       }
     } else {
-      const [next, ...remaining] = submission.continuations;
-      nextScope = {
-        retryAttempt: next?.retryAttempt ?? 0,
-        threadIds: next?.threadIds ?? null,
-        continuations: remaining,
-        retryDelayMs: 0,
-      };
+      nextScope = nextScopeFromContinuations(submission.continuations);
     }
     return {
       alreadyFinalized: false,
