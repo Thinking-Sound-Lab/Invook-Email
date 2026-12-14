@@ -44,6 +44,7 @@ import { enqueueDailyGmailWatchRenewal } from "./gmail-watch";
 import { GmailConnectionDeletingError, withGmailIdentityLock } from "./gmail-identity";
 import { deriveMailSyncProgress } from "./mail-sync-progress";
 import { getOrCreateGmailLabels } from "./gmail-labels";
+import { shouldRelocateGmailMessage } from "./gmail-message-relocation";
 import {
   inboxThreadCondition,
   visibleMessageCondition,
@@ -959,9 +960,68 @@ async function upsertMailboxMessageWithTransaction(
   transaction: DatabaseTransaction,
   activeRunId?: string,
 ) {
+    // Gmail message IDs are mailbox-unique; thread IDs are not. Lock the
+    // message identity before the destination thread so a split/merge cannot
+    // insert a second row while another ingest still holds the old thread.
+    await transaction.execute(
+      sql`select pg_advisory_xact_lock(hashtextextended(${`${input.accountId}:message:${input.providerMessageId}`}, 0))`,
+    );
     await transaction.execute(
       sql`select pg_advisory_xact_lock(hashtextextended(${`${input.accountId}:${input.providerThreadId}`}, 0))`,
     );
+    const [existingStoredMessage] = await transaction
+      .select({
+        id: messages.id,
+        threadId: messages.threadId,
+        providerThreadId: threads.providerThreadId,
+        direction: messages.direction,
+        sender: messages.sender,
+        recipients: messages.recipients,
+        providerHistoryId: messages.providerHistoryId,
+        internalDate: messages.internalDate,
+        sizeEstimate: messages.sizeEstimate,
+        headerLines: messages.headerLines,
+        subject: messages.subject,
+        snippet: messages.snippet,
+        bodyText: messages.bodyText,
+        bodyHtml: messages.bodyHtml,
+        sentAt: messages.sentAt,
+      })
+      .from(messages)
+      .innerJoin(threads, eq(threads.id, messages.threadId))
+      .where(
+        and(
+          eq(messages.accountId, input.accountId),
+          eq(messages.providerMessageId, input.providerMessageId),
+        ),
+      )
+      .orderBy(
+        sql`case when ${threads.providerThreadId} = ${input.providerThreadId} then 0 else 1 end`,
+      )
+      .for("update")
+      .limit(1);
+    const shouldRelocate =
+      existingStoredMessage !== undefined &&
+      shouldRelocateGmailMessage({
+        storedProviderThreadId: existingStoredMessage.providerThreadId,
+        incomingProviderThreadId: input.providerThreadId,
+        incomingHistoryId: input.providerHistoryId,
+        storedHistoryId: existingStoredMessage.providerHistoryId,
+      });
+    if (
+      existingStoredMessage &&
+      existingStoredMessage.providerThreadId !== input.providerThreadId &&
+      !shouldRelocate
+    ) {
+      return {
+        messageId: existingStoredMessage.id,
+        threadId: existingStoredMessage.threadId,
+        destinationThreadId: null,
+        previousThreadId: null,
+        changed: false,
+      };
+    }
+
     const [existingThread] = await transaction
       .select({ id: threads.id })
       .from(threads)
@@ -1015,30 +1075,15 @@ async function upsertMailboxMessageWithTransaction(
       .where(eq(threads.id, threadId))
       .limit(1);
 
-    const [existingMessage] = await transaction
-      .select({
-        id: messages.id,
-        direction: messages.direction,
-        sender: messages.sender,
-        recipients: messages.recipients,
-        providerHistoryId: messages.providerHistoryId,
-        internalDate: messages.internalDate,
-        sizeEstimate: messages.sizeEstimate,
-        headerLines: messages.headerLines,
-        subject: messages.subject,
-        snippet: messages.snippet,
-        bodyText: messages.bodyText,
-        bodyHtml: messages.bodyHtml,
-        sentAt: messages.sentAt,
-      })
-      .from(messages)
-      .where(
-        and(
-          eq(messages.threadId, threadId),
-          eq(messages.providerMessageId, input.providerMessageId),
-        ),
-      )
-      .limit(1);
+    let previousThreadId: string | null = null;
+    if (shouldRelocate && existingStoredMessage) {
+      previousThreadId = existingStoredMessage.threadId;
+      await transaction
+        .update(messages)
+        .set({ threadId, updatedAt: new Date() })
+        .where(eq(messages.id, existingStoredMessage.id));
+    }
+    const existingMessage = existingStoredMessage;
     const existingMemberships = existingMessage
       ? await transaction
           .select({ providerLabelId: labels.providerLabelId })
@@ -1077,6 +1122,7 @@ async function upsertMailboxMessageWithTransaction(
       existingMessage.bodyHtml !== input.bodyHtml ||
       existingMessage.sentAt.getTime() !== input.sentAt.getTime();
     const changed =
+      Boolean(previousThreadId) ||
       storedDataChanged ||
       !equalStringArrays(
         currentGmailLabelIds,
@@ -1178,8 +1224,13 @@ async function upsertMailboxMessageWithTransaction(
     }
 
     if (changed) {
+      if (previousThreadId) {
+        await refreshThreadProjection(transaction, previousThreadId, {
+          incrementContentVersion: true,
+        });
+      }
       await refreshThreadProjection(transaction, threadId, {
-        incrementContentVersion: contentChanged,
+        incrementContentVersion: contentChanged || Boolean(previousThreadId),
       });
       const [currentThread] = await transaction
         .select({
@@ -1219,7 +1270,13 @@ async function upsertMailboxMessageWithTransaction(
       }
     }
 
-    return { messageId, threadId, changed };
+    return {
+      messageId,
+      threadId,
+      destinationThreadId: threadId,
+      previousThreadId,
+      changed,
+    };
 }
 
 export async function upsertMailboxMessage(
@@ -1269,6 +1326,7 @@ export async function upsertMailboxThreadMessages(
     };
     const run = await assertActiveMailSyncRun({ ...runInput, shouldLock: false }, transaction);
     let threadId: string | null = null;
+    let fallbackThreadId: string | null = null;
     let changed = false;
     for (const message of input.messages) {
       const stored = await upsertMailboxMessageWithTransaction(
@@ -1276,12 +1334,16 @@ export async function upsertMailboxThreadMessages(
         transaction,
         input.activeRunId,
       );
-      if (threadId && stored.threadId !== threadId) {
-        throw new Error("Gmail thread messages mapped to different local threads.");
+      fallbackThreadId ??= stored.threadId ?? null;
+      if (stored.destinationThreadId) {
+        if (threadId && stored.destinationThreadId !== threadId) {
+          throw new Error("Gmail thread messages mapped to different local threads.");
+        }
+        threadId = stored.destinationThreadId;
       }
-      threadId = stored.threadId;
       changed ||= stored.changed;
     }
+    threadId ??= fallbackThreadId;
     if (!threadId) throw new Error("The Gmail thread stored no messages.");
     await enqueueLiveInboxThreadLabelAnalyses(
       {
@@ -1316,7 +1378,7 @@ export async function deleteIndexedMessage(
   database: Database = getDatabase(),
 ) {
   return database.transaction(async (transaction) => {
-    const [storedMessage] = await transaction
+    const storedMessages = await transaction
       .select({
         id: messages.id,
         userId: messages.userId,
@@ -1337,48 +1399,64 @@ export async function deleteIndexedMessage(
           eq(threads.accountId, input.accountId),
           eq(messages.providerMessageId, input.providerMessageId),
         ),
-      )
-      .limit(1);
-    if (!storedMessage) {
-      return { changed: false, threadId: null, wasVisible: false };
+      );
+    if (storedMessages.length === 0) {
+      return {
+        changed: false,
+        threadId: null,
+        threadIds: [] as string[],
+        wasVisible: false,
+      };
     }
 
-    const attachmentObjects = await transaction
-      .select({ objectKey: messageAttachments.objectKey })
-      .from(messageAttachments)
-      .where(eq(messageAttachments.messageId, storedMessage.id));
-    const objectKeys = attachmentObjects
-      .map((attachment) => attachment.objectKey)
-      .filter((key): key is string => Boolean(key))
-      .sort();
-    await enqueueWorkflowStepWithExecutor(
-      {
-        userId: storedMessage.userId,
-        accountId: input.accountId,
-        stepType: "gmail.objects.delete",
-        payload: {
-          manifest: {
-            providerMessageId: input.providerMessageId,
-            providerThreadId: storedMessage.providerThreadId,
-            providerHistoryId:
-              input.providerHistoryId ?? storedMessage.providerHistoryId,
-            objectKeys,
+    const objectKeys = new Set<string>();
+    const threadIds = new Set<string>();
+    let wasVisible = false;
+    for (const storedMessage of storedMessages) {
+      threadIds.add(storedMessage.threadId);
+      wasVisible ||= storedMessage.assignmentId !== null;
+      const attachmentObjects = await transaction
+        .select({ objectKey: messageAttachments.objectKey })
+        .from(messageAttachments)
+        .where(eq(messageAttachments.messageId, storedMessage.id));
+      for (const attachment of attachmentObjects) {
+        if (attachment.objectKey) objectKeys.add(attachment.objectKey);
+      }
+      await enqueueWorkflowStepWithExecutor(
+        {
+          userId: storedMessage.userId,
+          accountId: input.accountId,
+          stepType: "gmail.objects.delete",
+          payload: {
+            manifest: {
+              providerMessageId: input.providerMessageId,
+              providerThreadId: storedMessage.providerThreadId,
+              providerHistoryId:
+                input.providerHistoryId ?? storedMessage.providerHistoryId,
+              objectKeys: attachmentObjects
+                .map((attachment) => attachment.objectKey)
+                .filter((key): key is string => Boolean(key))
+                .sort(),
+            },
           },
+          idempotencyKey: `gmail-object-delete:${input.accountId}:${input.providerMessageId}:${storedMessage.updatedAt.toISOString()}`,
+          maxAttempts: 10,
         },
-        idempotencyKey: `gmail-object-delete:${input.accountId}:${input.providerMessageId}:${storedMessage.updatedAt.toISOString()}`,
-        maxAttempts: 10,
-      },
-      transaction,
-    );
-
-    await transaction.delete(messages).where(eq(messages.id, storedMessage.id));
-    await refreshThreadProjection(transaction, storedMessage.threadId);
+        transaction,
+      );
+      await transaction.delete(messages).where(eq(messages.id, storedMessage.id));
+    }
+    for (const threadId of threadIds) {
+      await refreshThreadProjection(transaction, threadId);
+    }
+    const deletedThreadIds = [...threadIds];
 
     return {
       changed: true,
-      threadId: storedMessage.threadId,
-      objectKeys,
-      wasVisible: storedMessage.assignmentId !== null,
+      threadId: deletedThreadIds[0] ?? null,
+      threadIds: deletedThreadIds,
+      objectKeys: [...objectKeys].sort(),
+      wasVisible,
     };
   });
 }
