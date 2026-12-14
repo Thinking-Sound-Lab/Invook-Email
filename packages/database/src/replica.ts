@@ -823,6 +823,9 @@ export async function applyGmailHistoryBatch(
       const result = await upsertMailboxMessage(message, executor);
       if (result.changed) {
         changedThreadIds.add(result.threadId);
+        if (result.previousThreadId) {
+          changedThreadIds.add(result.previousThreadId);
+        }
       }
     }
     for (const labelChange of input.labelChanges) {
@@ -850,8 +853,10 @@ export async function applyGmailHistoryBatch(
         },
         executor,
       );
-      if (result.changed && result.threadId && result.wasVisible) {
-        changedThreadIds.add(result.threadId);
+      if (result.changed && result.wasVisible) {
+        for (const threadId of result.threadIds) {
+          changedThreadIds.add(threadId);
+        }
       }
     }
     await enqueueLiveInboxThreadLabelAnalyses(

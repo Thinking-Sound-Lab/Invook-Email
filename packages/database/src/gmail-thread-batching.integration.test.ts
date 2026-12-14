@@ -23,7 +23,10 @@ import {
   isMailSyncThreadComplete,
   recordMailSyncPage,
 } from "./workflows";
-import { upsertMailboxThreadMessages } from "./repositories";
+import {
+  upsertMailboxMessage,
+  upsertMailboxThreadMessages,
+} from "./repositories";
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
 
@@ -300,6 +303,113 @@ test(
         .from(gmailSyncItems)
         .where(eq(gmailSyncItems.runId, runId));
       assert.equal(checkpoint?.status, "running");
+    } finally {
+      await database.delete(profiles).where(eq(profiles.id, userId));
+      await client.end();
+    }
+  },
+);
+
+test(
+  "a Gmail rethread moves the stored message instead of inserting a second copy",
+  { skip: !testDatabaseUrl },
+  async () => {
+    if (!testDatabaseUrl) return;
+    const client = postgres(testDatabaseUrl, { max: 1, prepare: false });
+    const database = drizzle(client, { schema });
+    const userId = uuidv4();
+    const accountId = uuidv4();
+    const originalProviderThreadId = `provider-thread-${uuidv4()}`;
+    const splitProviderThreadId = `provider-thread-${uuidv4()}`;
+    const providerMessageId = `provider-message-${uuidv4()}`;
+    const sentAt = new Date("2026-12-14T10:00:00.000Z");
+    const message = (
+      providerThreadId: string,
+      providerHistoryId: string,
+    ): IndexedMessage => ({
+      userId,
+      accountId,
+      providerThreadId,
+      providerMessageId,
+      subject: "Split conversation",
+      snippet: "Moved to a new thread",
+      participants: ["sender@example.test"],
+      gmailLabels: [{ providerLabelId: "INBOX", name: "Inbox" }],
+      providerHistoryId,
+      internalDate: sentAt,
+      sizeEstimate: 128,
+      headerLines: [],
+      sentAt,
+      direction: "incoming",
+      sender: { raw: "sender@example.test", email: "sender@example.test" },
+      recipients: [`${accountId}@example.com`],
+      bodyText: "Moved to a new thread",
+      bodyHtml: null,
+      ingestionMode: "incremental",
+      attachments: [],
+    });
+    try {
+      await database.insert(profiles).values({
+        id: userId,
+        displayName: "Rethread test",
+        email: `${userId}@example.test`,
+      });
+      await database.insert(connectedAccounts).values({
+        id: accountId,
+        userId,
+        providerAccountId: `provider-${accountId}`,
+        email: `${accountId}@example.com`,
+      });
+
+      const original = await upsertMailboxMessage(
+        message(originalProviderThreadId, "100"),
+        database,
+      );
+      assert.equal(original.changed, true);
+      assert.equal(original.previousThreadId, null);
+
+      const relocated = await upsertMailboxMessage(
+        message(splitProviderThreadId, "150"),
+        database,
+      );
+      assert.equal(relocated.changed, true);
+      assert.equal(relocated.previousThreadId, original.threadId);
+      assert.notEqual(relocated.threadId, original.threadId);
+
+      const storedMessages = await database
+        .select({
+          id: messages.id,
+          threadId: messages.threadId,
+          providerHistoryId: messages.providerHistoryId,
+        })
+        .from(messages)
+        .where(eq(messages.accountId, accountId));
+      assert.equal(storedMessages.length, 1);
+      assert.equal(storedMessages[0]?.id, original.messageId);
+      assert.equal(storedMessages[0]?.threadId, relocated.threadId);
+      assert.equal(storedMessages[0]?.providerHistoryId, "150");
+
+      const originalThread = await database
+        .select({ id: threads.id })
+        .from(threads)
+        .where(eq(threads.id, original.threadId));
+      assert.deepEqual(originalThread, []);
+
+      const stale = await upsertMailboxMessage(
+        message(originalProviderThreadId, "100"),
+        database,
+      );
+      assert.equal(stale.changed, false);
+      assert.equal(stale.threadId, relocated.threadId);
+      assert.equal(
+        (
+          await database
+            .select({ threadId: messages.threadId })
+            .from(messages)
+            .where(eq(messages.accountId, accountId))
+        )[0]?.threadId,
+        relocated.threadId,
+      );
     } finally {
       await database.delete(profiles).where(eq(profiles.id, userId));
       await client.end();

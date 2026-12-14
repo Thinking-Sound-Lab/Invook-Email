@@ -339,11 +339,11 @@ export async function runGmailMessageRefresh(job: WorkflowStepJob) {
       accountId: account.id,
       providerMessageId,
     });
-    if (deleted.threadId) {
+    for (const threadId of deleted.threadIds) {
       await recordMailboxMessageRefresh({
         userId: account.userId,
         accountId: account.id,
-        threadId: deleted.threadId,
+        threadId,
       });
     }
     return { status: "gone", providerMessageId };
