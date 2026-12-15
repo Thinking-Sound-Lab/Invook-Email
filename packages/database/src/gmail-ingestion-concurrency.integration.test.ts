@@ -7,7 +7,11 @@ import postgres from "postgres";
 import { v4 as uuidv4 } from "uuid";
 
 import type { Database } from "./client";
-import { InactiveMailSyncRunError, upsertMailboxThreadMessages } from "./repositories";
+import {
+  deleteIndexedMessage,
+  InactiveMailSyncRunError,
+  upsertMailboxThreadMessages,
+} from "./repositories";
 import * as schema from "./schema";
 import { ensureBuiltInInvookLabels } from "./thread-label-analysis";
 import type { IndexedMessage } from "./types";
@@ -218,3 +222,105 @@ for (const transition of ["superseded", "disconnected"] as const) {
     }
   });
 }
+
+test("deleting the last committed message keeps siblings still being ingested on the same thread", {
+  skip: !testDatabaseUrl, timeout: 15_000,
+}, async () => {
+  if (!testDatabaseUrl) return;
+  let resolveStarted: (() => void) | undefined;
+  const started = new Promise<void>((resolve) => {
+    resolveStarted = resolve;
+  });
+  const deleteClient = postgres(testDatabaseUrl, {
+    max: 1,
+    prepare: false,
+    debug: (_connection, query) => {
+      const normalized = query.toLowerCase();
+      if (
+        normalized.includes("pg_advisory_xact_lock") ||
+        (normalized.includes("delete from") && normalized.includes("threads"))
+      ) {
+        resolveStarted?.();
+      }
+    },
+  });
+  const controlClient = postgres(testDatabaseUrl, { max: 1, prepare: false });
+  const deleteDatabase = drizzle(deleteClient, { schema });
+  const controlDatabase = drizzle(controlClient, { schema });
+  const fixture = await createIngestionFixture(controlDatabase);
+  const [providerThreadId] = fixture.providerThreadIds;
+  assert.ok(providerThreadId);
+  const firstMessage = fixture.message(providerThreadId);
+  const siblingProviderMessageId = `sibling-${providerThreadId}`;
+  const control = await controlClient.reserve();
+  let isControlReserved = true;
+  let deletion: ReturnType<typeof deleteIndexedMessage> | undefined;
+  try {
+    await upsertMailboxThreadMessages(
+      { messages: [firstMessage], activeRunId: fixture.runId },
+      controlDatabase,
+    );
+    const [thread] = await controlDatabase
+      .select({ id: schema.threads.id })
+      .from(schema.threads)
+      .where(eq(schema.threads.accountId, fixture.accountId));
+    assert.ok(thread);
+
+    await control`begin`;
+    await control`select pg_advisory_xact_lock(hashtextextended(${`${fixture.accountId}:${providerThreadId}`}, 0))`;
+    await control`
+      insert into messages (
+        user_id, account_id, thread_id, provider_message_id, direction,
+        sender, recipients, internal_date, sent_at, subject, snippet, body_text
+      ) values (
+        ${fixture.userId}::uuid,
+        ${fixture.accountId}::uuid,
+        ${thread.id}::uuid,
+        ${siblingProviderMessageId},
+        'incoming',
+        '{"raw":"sender@example.test","email":"sender@example.test"}'::jsonb,
+        '["sibling@example.test"]'::jsonb,
+        ${firstMessage.sentAt},
+        ${firstMessage.sentAt},
+        'Sibling',
+        'Sibling body',
+        'Sibling body'
+      )
+    `;
+
+    deletion = deleteIndexedMessage(
+      {
+        accountId: fixture.accountId,
+        providerMessageId: firstMessage.providerMessageId,
+      },
+      deleteDatabase,
+    );
+    await started;
+    await control`commit`;
+    control.release();
+    isControlReserved = false;
+    await deletion;
+
+    const remaining = await controlDatabase
+      .select({ providerMessageId: schema.messages.providerMessageId })
+      .from(schema.messages)
+      .where(eq(schema.messages.accountId, fixture.accountId));
+    assert.deepEqual(
+      remaining.map((row) => row.providerMessageId),
+      [siblingProviderMessageId],
+    );
+    const remainingThreads = await controlDatabase
+      .select({ id: schema.threads.id })
+      .from(schema.threads)
+      .where(eq(schema.threads.accountId, fixture.accountId));
+    assert.equal(remainingThreads.length, 1);
+  } finally {
+    if (isControlReserved) {
+      await control`rollback`;
+      control.release();
+    }
+    if (deletion) await deletion.catch(() => undefined);
+    await controlDatabase.delete(schema.profiles).where(eq(schema.profiles.id, fixture.userId));
+    await Promise.all([deleteClient.end(), controlClient.end()]);
+  }
+});
