@@ -954,14 +954,22 @@ async function assertActiveMailSyncRun(
   return activeRun;
 }
 
+async function lockGmailThread(
+  transaction: DatabaseTransaction,
+  accountId: string,
+  providerThreadId: string,
+): Promise<void> {
+  await transaction.execute(
+    sql`select pg_advisory_xact_lock(hashtextextended(${`${accountId}:${providerThreadId}`}, 0))`,
+  );
+}
+
 async function upsertMailboxMessageWithTransaction(
   input: IndexedMessage,
   transaction: DatabaseTransaction,
   activeRunId?: string,
 ) {
-    await transaction.execute(
-      sql`select pg_advisory_xact_lock(hashtextextended(${`${input.accountId}:${input.providerThreadId}`}, 0))`,
-    );
+    await lockGmailThread(transaction, input.accountId, input.providerThreadId);
     const [existingThread] = await transaction
       .select({ id: threads.id })
       .from(threads)
@@ -1316,69 +1324,86 @@ export async function deleteIndexedMessage(
   database: Database = getDatabase(),
 ) {
   return database.transaction(async (transaction) => {
-    const [storedMessage] = await transaction
-      .select({
-        id: messages.id,
-        userId: messages.userId,
-        threadId: messages.threadId,
-        providerThreadId: threads.providerThreadId,
-        providerHistoryId: messages.providerHistoryId,
-        assignmentId: threadLabelAssignments.id,
-        updatedAt: messages.updatedAt,
-      })
-      .from(messages)
-      .innerJoin(threads, eq(threads.id, messages.threadId))
-      .leftJoin(
-        threadLabelAssignments,
-        eq(threadLabelAssignments.threadId, threads.id),
-      )
-      .where(
-        and(
-          eq(threads.accountId, input.accountId),
-          eq(messages.providerMessageId, input.providerMessageId),
-        ),
-      )
-      .limit(1);
+    const loadStoredMessage = () =>
+      transaction
+        .select({
+          id: messages.id,
+          userId: messages.userId,
+          threadId: messages.threadId,
+          providerThreadId: threads.providerThreadId,
+          providerHistoryId: messages.providerHistoryId,
+          assignmentId: threadLabelAssignments.id,
+          updatedAt: messages.updatedAt,
+        })
+        .from(messages)
+        .innerJoin(threads, eq(threads.id, messages.threadId))
+        .leftJoin(
+          threadLabelAssignments,
+          eq(threadLabelAssignments.threadId, threads.id),
+        )
+        .where(
+          and(
+            eq(threads.accountId, input.accountId),
+            eq(messages.providerMessageId, input.providerMessageId),
+          ),
+        )
+        .limit(1);
+
+    const [storedMessage] = await loadStoredMessage();
     if (!storedMessage) {
+      return { changed: false, threadId: null, wasVisible: false };
+    }
+
+    // Initial ingest of this Gmail thread uses the same advisory key and can
+    // still hold uncommitted sibling messages. Without the lock,
+    // refreshThreadProjection may delete the thread after seeing only this
+    // committed row, and CASCADE then wipes those siblings when ingest commits.
+    await lockGmailThread(
+      transaction,
+      input.accountId,
+      storedMessage.providerThreadId,
+    );
+    const [lockedMessage] = await loadStoredMessage();
+    if (!lockedMessage) {
       return { changed: false, threadId: null, wasVisible: false };
     }
 
     const attachmentObjects = await transaction
       .select({ objectKey: messageAttachments.objectKey })
       .from(messageAttachments)
-      .where(eq(messageAttachments.messageId, storedMessage.id));
+      .where(eq(messageAttachments.messageId, lockedMessage.id));
     const objectKeys = attachmentObjects
       .map((attachment) => attachment.objectKey)
       .filter((key): key is string => Boolean(key))
       .sort();
     await enqueueWorkflowStepWithExecutor(
       {
-        userId: storedMessage.userId,
+        userId: lockedMessage.userId,
         accountId: input.accountId,
         stepType: "gmail.objects.delete",
         payload: {
           manifest: {
             providerMessageId: input.providerMessageId,
-            providerThreadId: storedMessage.providerThreadId,
+            providerThreadId: lockedMessage.providerThreadId,
             providerHistoryId:
-              input.providerHistoryId ?? storedMessage.providerHistoryId,
+              input.providerHistoryId ?? lockedMessage.providerHistoryId,
             objectKeys,
           },
         },
-        idempotencyKey: `gmail-object-delete:${input.accountId}:${input.providerMessageId}:${storedMessage.updatedAt.toISOString()}`,
+        idempotencyKey: `gmail-object-delete:${input.accountId}:${input.providerMessageId}:${lockedMessage.updatedAt.toISOString()}`,
         maxAttempts: 10,
       },
       transaction,
     );
 
-    await transaction.delete(messages).where(eq(messages.id, storedMessage.id));
-    await refreshThreadProjection(transaction, storedMessage.threadId);
+    await transaction.delete(messages).where(eq(messages.id, lockedMessage.id));
+    await refreshThreadProjection(transaction, lockedMessage.threadId);
 
     return {
       changed: true,
-      threadId: storedMessage.threadId,
+      threadId: lockedMessage.threadId,
       objectKeys,
-      wasVisible: storedMessage.assignmentId !== null,
+      wasVisible: lockedMessage.assignmentId !== null,
     };
   });
 }
