@@ -93,6 +93,7 @@ test("a draft is written for the scoped user with a key stable per tool call", a
   });
   assert.equal(saved[0]?.userId, userId);
   assert.equal(saved[0]?.operation, "create");
+  assert.equal(saved[0]?.refreshExistingDraft, undefined);
   assert.equal(saved[0]?.idempotencyKey, saved[1]?.idempotencyKey);
   assert.notEqual(saved[0]?.idempotencyKey, saved[2]?.idempotencyKey);
   assert.deepEqual(saved[0]?.fields, {
@@ -136,11 +137,13 @@ test("sending writes the approved content to the draft, then sends that draft", 
   assert.deepEqual(retried, result);
   assert.equal(saved[0]?.operation, "update");
   assert.deepEqual(saved[0]?.fields.body, email.body);
+  assert.equal(saved[0]?.refreshExistingDraft, true);
   assert.equal(sent[0]?.providerDraftId, "r-123");
   assert.equal(sent[0]?.userId, userId);
   // A re-approved or retried call reuses both Gmail write keys.
   assert.equal(sent[0]?.idempotencyKey, sent[1]?.idempotencyKey);
   assert.equal(saved[0]?.idempotencyKey, saved[1]?.idempotencyKey);
+  assert.equal(saved[1]?.refreshExistingDraft, true);
   assert.notEqual(saved[0]?.idempotencyKey, sent[0]?.idempotencyKey);
 });
 

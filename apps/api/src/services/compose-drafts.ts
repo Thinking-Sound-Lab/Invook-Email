@@ -59,6 +59,12 @@ export interface SaveComposeDraftInput {
   fields: GmailComposeDraftFields;
   providerDraftId?: string;
   source?: GmailComposeDraftSource;
+  /**
+   * Re-applies these fields to Gmail even when the idempotency record is
+   * already complete. Agent send uses this so a retried approval cannot mail a
+   * draft that was edited in place after the first write.
+   */
+  refreshExistingDraft?: boolean;
 }
 
 export interface ComposeDraftDependencies {
@@ -161,6 +167,26 @@ async function completedResponse(
   return { draft: result, stepId };
 }
 
+async function replaceProviderDraft(
+  input: SaveComposeDraftInput,
+  providerDraftId: string,
+  raw: Buffer,
+  replyThreadId: string | null,
+  dependencies: ComposeDraftDependencies,
+): Promise<GmailDraft> {
+  const current = await dependencies.getDraft(
+    input.access.accessToken,
+    providerDraftId,
+  );
+  if (replyThreadId && current.message.threadId !== replyThreadId) {
+    throw new GmailReplyContextUnavailableError();
+  }
+  return dependencies.updateDraft(input.access.accessToken, providerDraftId, {
+    raw,
+    threadId: current.message.threadId,
+  });
+}
+
 async function recoverPendingWrite(
   input: SaveComposeDraftInput,
   pending: Extract<BeginGmailDraftWriteResult, { outcome: "pending" }>,
@@ -219,7 +245,7 @@ export async function saveComposeDraft(
     idempotencyKey: input.idempotencyKey,
     requestFingerprint: requestFingerprint(input),
   });
-  if (write.outcome === "complete") {
+  if (write.outcome === "complete" && !input.refreshExistingDraft) {
     return completedResponse(
       input,
       write.operationId,
@@ -241,11 +267,30 @@ export async function saveComposeDraft(
     messageId: operationMessageId(write.operationId),
   });
   if (!raw) {
-    await dependencies.abandonWrite({
-      operationId: write.operationId,
-      userId: input.userId,
-    });
+    if (write.outcome === "claimed") {
+      await dependencies.abandonWrite({
+        operationId: write.operationId,
+        userId: input.userId,
+      });
+    }
     throw new Error("The Gmail message could not be composed.");
+  }
+
+  const replyThreadId = replyContext?.providerThreadId ?? null;
+  if (write.outcome === "complete") {
+    const saved = await replaceProviderDraft(
+      input,
+      write.result.providerDraftId,
+      raw,
+      replyThreadId,
+      dependencies,
+    );
+    return completedResponse(
+      input,
+      write.operationId,
+      providerResult(saved),
+      dependencies,
+    );
   }
 
   let hasStartedProviderWrite = false;
@@ -255,7 +300,7 @@ export async function saveComposeDraft(
       hasStartedProviderWrite = true;
       saved = await dependencies.createDraft(input.access.accessToken, {
         raw,
-        ...(replyContext ? { threadId: replyContext.providerThreadId } : {}),
+        ...(replyThreadId ? { threadId: replyThreadId } : {}),
       });
     } else {
       if (!input.providerDraftId) {
@@ -267,10 +312,7 @@ export async function saveComposeDraft(
         input.access.accessToken,
         input.providerDraftId,
       );
-      if (
-        replyContext &&
-        current.message.threadId !== replyContext.providerThreadId
-      ) {
+      if (replyThreadId && current.message.threadId !== replyThreadId) {
         throw new GmailReplyContextUnavailableError();
       }
       hasStartedProviderWrite = true;

@@ -134,7 +134,39 @@ test("a completed create retry reuses the provider result without creating a dup
 
   assert.deepEqual(retry, first);
   assert.equal(counts.create, 1);
+  assert.equal(counts.update, 0);
   assert.equal(counts.catchup, 2);
+});
+
+test("refreshing a completed write updates the existing Gmail draft", async () => {
+  const { dependencies, counts } = memoryDependencies();
+  let updatedDraftId: string | undefined;
+  let updatedRaw: Buffer | undefined;
+  dependencies.updateDraft = async (_accessToken, providerDraftId, write) => {
+    counts.update += 1;
+    updatedDraftId = providerDraftId;
+    updatedRaw = write.raw;
+    return gmailDraft();
+  };
+  const input = {
+    userId,
+    access,
+    operation: "create" as const,
+    idempotencyKey,
+    fields,
+  };
+
+  const first = await saveComposeDraft(input, dependencies);
+  const retry = await saveComposeDraft(
+    { ...input, refreshExistingDraft: true },
+    dependencies,
+  );
+
+  assert.equal(retry.draft.providerDraftId, first.draft.providerDraftId);
+  assert.equal(counts.create, 1);
+  assert.equal(counts.update, 1);
+  assert.equal(updatedDraftId, "provider-draft");
+  assert.match(updatedRaw?.toString("utf8") ?? "", /\r\n\r\nDraft body$/);
 });
 
 test("a retry after catch-up failure does not repeat the completed provider write", async () => {
