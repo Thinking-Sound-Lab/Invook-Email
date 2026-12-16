@@ -267,6 +267,7 @@ export function createAgentCapabilities(
   async function writeDraft(
     input: AgentEmailInput,
     idempotencyKey: string,
+    options: { refreshExistingDraft?: boolean } = {},
   ): Promise<{
     access: GmailProviderAccess;
     providerDraftId: string;
@@ -284,6 +285,7 @@ export function createAgentCapabilities(
         fields,
         source,
         ...(input.draftId ? { providerDraftId: input.draftId } : {}),
+        ...(options.refreshExistingDraft ? { refreshExistingDraft: true } : {}),
       });
       return {
         access,
@@ -398,10 +400,12 @@ export function createAgentCapabilities(
     async sendEmail(input, { toolCallId }): Promise<AgentSendOutput> {
       try {
         if (!(await scope.ensureRunActive())) return failed(RUN_SUPERSEDED_REASON);
-        // The approved content is written to the draft first, and the send is
-        // bound to that exact draft message, so an edit made after approval is
-        // refused rather than sent.
-        const draft = await writeDraft(input, writeKey(toolCallId, "send-draft"));
+        // The approved content is written to the draft first, including on a
+        // retried send: Gmail keeps the same message ID across in-place draft
+        // edits, so a completed first write would otherwise send later edits.
+        const draft = await writeDraft(input, writeKey(toolCallId, "send-draft"), {
+          refreshExistingDraft: true,
+        });
         if (!(await scope.ensureRunActive())) return failed(RUN_SUPERSEDED_REASON);
         try {
           const sent = await dependencies.sendDraft({
