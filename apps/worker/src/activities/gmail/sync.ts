@@ -34,6 +34,7 @@ import {
 } from "@invook/database";
 import {
   getGmailMessage,
+  getGmailMessageState,
   getGmailThread,
   GmailApiError,
   GOOGLE_REAUTHENTICATION_REQUIRED_ERROR_CODE,
@@ -52,6 +53,7 @@ import type {
 } from "@invook/workflows";
 
 import { gmailContentConcurrency } from "./concurrency";
+import { listRepairOrphanMessageIdsToDelete } from "./repair-orphan-messages";
 import {
   GmailConnectionInactiveError,
   runGmailConnectionCleanup,
@@ -367,9 +369,11 @@ export async function runGmailMessageRefresh(job: WorkflowStepJob) {
 /**
  * Replays the history accumulated during discovery and publishes the replica.
  *
- * A repair run additionally reconciles deletions: a message absent from the
- * provider is only discoverable by differencing the run's discovered set
- * against the stored one, which incremental history can never report.
+ * A repair run additionally reconciles deletions that predate the repair
+ * baseline, which incremental history can never report. Messages on threads
+ * this run never listed are only candidates: Gmail must 404 before the replica
+ * row is dropped, because a later reply can hide a still-present thread from
+ * the rest of `threads.list` after an earlier page was already ingested.
  */
 export async function finalizeGmailSyncActivity(
   input: GmailSyncFinalizeInput,
@@ -399,9 +403,15 @@ export async function finalizeGmailSyncActivity(
         }),
         getIndexedMessageIds(account.id),
       ]);
-      const providerMessageIdSet = new Set(providerMessageIds);
-      for (const providerMessageId of storedMessageIds) {
-        if (providerMessageIdSet.has(providerMessageId)) continue;
+      const goneMessageIds = await listRepairOrphanMessageIdsToDelete({
+        storedMessageIds,
+        discoveredProviderMessageIds: new Set(providerMessageIds),
+        concurrency: gmailContentConcurrency,
+        lookupGmailMessage: async (providerMessageId) => {
+          await getGmailMessageState(credential.accessToken, providerMessageId);
+        },
+      });
+      for (const providerMessageId of goneMessageIds) {
         await deleteIndexedMessage({
           accountId: account.id,
           providerMessageId,
