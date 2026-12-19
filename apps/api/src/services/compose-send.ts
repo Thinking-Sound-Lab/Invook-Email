@@ -6,6 +6,7 @@ import {
   beginGmailDraftWrite,
   completeGmailDraftWrite,
   enqueueGmailHistoryCatchup,
+  getLatestCompletedGmailDraftWriteOperationId,
   prepareGmailDraftSend,
   withGmailDraftSendLock,
   type BeginGmailDraftWriteResult,
@@ -14,12 +15,15 @@ import {
 import {
   getGmailDraft,
   getGmailMessageState,
+  getGmailThread,
   GmailApiError,
   sendGmailDraft,
   type GmailDraft,
+  type GmailFullMessage,
   type GmailMessageState,
 } from "@invook/gmail";
 
+import { composeOperationMessageId } from "./compose-operation-message-id";
 import type { GmailProviderAccess } from "./gmail-provider";
 
 export class GmailDraftSendPendingError extends Error {
@@ -54,8 +58,10 @@ export interface ComposeSendDependencies {
   prepareSend: typeof prepareGmailDraftSend;
   completeWrite: typeof completeGmailDraftWrite;
   abandonUnpreparedSend: typeof abandonUnpreparedGmailDraftSend;
+  getLatestDraftWriteOperationId: typeof getLatestCompletedGmailDraftWriteOperationId;
   getDraft: typeof getGmailDraft;
   getMessageState: typeof getGmailMessageState;
+  getThread: typeof getGmailThread;
   sendDraft: typeof sendGmailDraft;
   enqueueCatchup: typeof enqueueGmailHistoryCatchup;
 }
@@ -66,8 +72,10 @@ const defaultDependencies: ComposeSendDependencies = {
   prepareSend: prepareGmailDraftSend,
   completeWrite: completeGmailDraftWrite,
   abandonUnpreparedSend: abandonUnpreparedGmailDraftSend,
+  getLatestDraftWriteOperationId: getLatestCompletedGmailDraftWriteOperationId,
   getDraft: getGmailDraft,
   getMessageState: getGmailMessageState,
+  getThread: getGmailThread,
   sendDraft: sendGmailDraft,
   enqueueCatchup: enqueueGmailHistoryCatchup,
 };
@@ -130,11 +138,68 @@ async function completeSend(
   return completedResponse(input, operationId, result, dependencies);
 }
 
+function normalizeRfc822MessageId(value: string): string {
+  return value.replace(/^<|>$/g, "").trim().toLowerCase();
+}
+
+function rfc822MessageIdFromRaw(raw: string): string | null {
+  let decoded: string;
+  try {
+    decoded = Buffer.from(raw, "base64url").toString("latin1");
+  } catch {
+    return null;
+  }
+  const headerBlock = decoded.split(/\r?\n\r?\n/, 1)[0] ?? "";
+  const unfolded = headerBlock.replace(/\r?\n[ \t]+/g, " ");
+  const match = unfolded.match(/^message-id:\s*(.+)$/im);
+  const value = match?.[1]?.trim();
+  if (!value) return null;
+  return normalizeRfc822MessageId(value) || null;
+}
+
+function rfc822MessageIdFromPayload(message: GmailFullMessage): string | null {
+  const header = message.payload.headers?.find(
+    (candidate) => candidate.name?.toLowerCase() === "message-id",
+  );
+  const value = header?.value?.trim();
+  if (!value) return null;
+  return normalizeRfc822MessageId(value) || null;
+}
+
+function isRecoveredSentMessage(
+  message: GmailMessageState,
+  target: GmailDraftWriteResult,
+): boolean {
+  return (
+    message.threadId === target.providerThreadId &&
+    Boolean(message.labelIds?.includes("SENT"))
+  );
+}
+
+async function resolveRfc822MessageId(
+  input: SendComposeDraftInput,
+  target: GmailDraftWriteResult,
+  draftRaw: string | undefined,
+  dependencies: ComposeSendDependencies,
+): Promise<string | null> {
+  if (draftRaw) {
+    const fromDraft = rfc822MessageIdFromRaw(draftRaw);
+    if (fromDraft) return fromDraft;
+  }
+  const writeOperationId = await dependencies.getLatestDraftWriteOperationId({
+    userId: input.userId,
+    accountId: input.access.accountId,
+    providerDraftId: target.providerDraftId,
+  });
+  return writeOperationId ? composeOperationMessageId(writeOperationId) : null;
+}
+
 async function performPreparedSend(
   input: SendComposeDraftInput,
   operationId: string,
   target: GmailDraftWriteResult,
   dependencies: ComposeSendDependencies,
+  draftRaw?: string,
 ): Promise<GmailComposeSendResponse> {
   let message: GmailMessageState;
   try {
@@ -144,7 +209,13 @@ async function performPreparedSend(
     );
   } catch (error) {
     if (error instanceof GmailApiError && error.status === 404) {
-      return recoverSentMessage(input, operationId, target, dependencies);
+      return recoverSentMessage(
+        input,
+        operationId,
+        target,
+        dependencies,
+        draftRaw,
+      );
     }
     throw error;
   }
@@ -161,18 +232,45 @@ async function recoverSentMessage(
   operationId: string,
   target: GmailDraftWriteResult,
   dependencies: ComposeSendDependencies,
+  draftRaw?: string,
 ): Promise<GmailComposeSendResponse> {
   try {
     const message = await dependencies.getMessageState(
       input.access.accessToken,
       target.providerMessageId,
     );
-    if (
-      message.threadId !== target.providerThreadId ||
-      !message.labelIds?.includes("SENT")
-    ) {
-      throw new GmailDraftSendPendingError();
+    if (isRecoveredSentMessage(message, target)) {
+      return completeSend(
+        input,
+        operationId,
+        sentResult(target.providerDraftId, message),
+        dependencies,
+      );
     }
+  } catch (error) {
+    if (!(error instanceof GmailApiError) || error.status !== 404) throw error;
+  }
+
+  const rfc822MessageId = await resolveRfc822MessageId(
+    input,
+    target,
+    draftRaw,
+    dependencies,
+  );
+  if (!rfc822MessageId) throw new GmailDraftSendPendingError();
+
+  try {
+    const thread = await dependencies.getThread(
+      input.access.accessToken,
+      target.providerThreadId,
+    );
+    const matches = (thread.messages ?? []).filter(
+      (message) =>
+        isRecoveredSentMessage(message, target) &&
+        rfc822MessageIdFromPayload(message) === rfc822MessageId,
+    );
+    const message = matches.length === 1 ? matches[0] : undefined;
+    if (!message) throw new GmailDraftSendPendingError();
     return completeSend(
       input,
       operationId,
@@ -229,7 +327,13 @@ async function prepareAndSend(
     userId: input.userId,
     result: target,
   });
-  return performPreparedSend(input, operationId, target, dependencies);
+  return performPreparedSend(
+    input,
+    operationId,
+    target,
+    dependencies,
+    draft.message.raw,
+  );
 }
 
 async function recoverPreparedSend(

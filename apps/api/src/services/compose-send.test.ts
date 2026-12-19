@@ -5,8 +5,10 @@ import type { BeginGmailDraftWriteResult } from "@invook/database";
 import { GmailApiError } from "@invook/gmail";
 
 import { parseGmailComposeSendRequest } from "../routes/compose-drafts";
+import { composeOperationMessageId } from "./compose-operation-message-id";
 import {
   GmailDraftChangedError,
+  GmailDraftSendPendingError,
   sendComposeDraft,
   type ComposeSendDependencies,
 } from "./compose-send";
@@ -15,6 +17,7 @@ const userId = "11111111-1111-4111-8111-111111111111";
 const accountId = "22222222-2222-4222-8222-222222222222";
 const idempotencyKey = "33333333-3333-4333-8333-333333333333";
 const providerDraftId = "provider-draft";
+const draftWriteOperationId = "draft-save-operation";
 const access = {
   accountId,
   accessToken: "access-token",
@@ -22,12 +25,18 @@ const access = {
 };
 
 function gmailDraft() {
+  const mime = [
+    "From: owner@example.com",
+    `Message-ID: <${composeOperationMessageId(draftWriteOperationId)}>`,
+    "",
+    "Body",
+  ].join("\r\n");
   return {
     id: providerDraftId,
     message: {
       id: "provider-draft-message",
       threadId: "provider-thread",
-      raw: "",
+      raw: Buffer.from(mime, "utf8").toString("base64url"),
     },
   };
 }
@@ -82,10 +91,32 @@ function memoryDependencies(input: {
       if (isSent) throw gmailNotFound();
       return gmailDraft();
     },
-    getMessageState: async () => ({
-      id: "provider-draft-message",
-      threadId: "provider-thread",
-      labelIds: ["SENT"],
+    getLatestDraftWriteOperationId: async () => draftWriteOperationId,
+    getMessageState: async (_accessToken, messageId) => {
+      if (messageId === "provider-draft-message") throw gmailNotFound();
+      return {
+        id: messageId,
+        threadId: "provider-thread",
+        labelIds: ["SENT"],
+      };
+    },
+    getThread: async () => ({
+      id: "provider-thread",
+      messages: [
+        {
+          id: "provider-sent-message",
+          threadId: "provider-thread",
+          labelIds: ["SENT"],
+          payload: {
+            headers: [
+              {
+                name: "Message-ID",
+                value: `<${composeOperationMessageId(draftWriteOperationId)}>`,
+              },
+            ],
+          },
+        },
+      ],
     }),
     sendDraft: async () => {
       counts.send += 1;
@@ -179,9 +210,71 @@ test("an ambiguous send response recovers from Gmail's SENT message", async () =
   );
   const retry = await sendComposeDraft(sendInput, dependencies);
 
-  assert.equal(retry.message.providerMessageId, "provider-draft-message");
+  assert.equal(retry.message.providerMessageId, "provider-sent-message");
   assert.equal(counts.send, 1);
   assert.equal(counts.catchup, 1);
+});
+
+test("send recovery uses the new SENT message after Gmail deletes the draft", async () => {
+  const { dependencies, counts } = memoryDependencies();
+  dependencies.sendDraft = async () => {
+    counts.send += 1;
+    return Promise.reject(gmailNotFound());
+  };
+
+  const sent = await sendComposeDraft(sendInput, dependencies);
+
+  assert.equal(sent.message.providerMessageId, "provider-sent-message");
+  assert.equal(counts.send, 1);
+});
+
+test("send recovery stays pending when the SENT message cannot be identified", async () => {
+  const { dependencies, counts } = memoryDependencies({
+    loseFirstSendResponse: true,
+  });
+  dependencies.getThread = async () => ({
+    id: "provider-thread",
+    messages: [
+      {
+        id: "other-sent-message",
+        threadId: "provider-thread",
+        labelIds: ["SENT"],
+        payload: {
+          headers: [{ name: "Message-ID", value: "<other@example.com>" }],
+        },
+      },
+    ],
+  });
+
+  await assert.rejects(
+    sendComposeDraft(sendInput, dependencies),
+    /connection closed after provider write/,
+  );
+  await assert.rejects(
+    sendComposeDraft(sendInput, dependencies),
+    GmailDraftSendPendingError,
+  );
+  assert.equal(counts.send, 1);
+});
+
+test("send recovery still accepts a draft message ID that Gmail kept as SENT", async () => {
+  const { dependencies, counts } = memoryDependencies({
+    loseFirstSendResponse: true,
+  });
+  dependencies.getMessageState = async () => ({
+    id: "provider-draft-message",
+    threadId: "provider-thread",
+    labelIds: ["SENT"],
+  });
+
+  await assert.rejects(
+    sendComposeDraft(sendInput, dependencies),
+    /connection closed after provider write/,
+  );
+  const retry = await sendComposeDraft(sendInput, dependencies);
+
+  assert.equal(retry.message.providerMessageId, "provider-draft-message");
+  assert.equal(counts.send, 1);
 });
 
 test("a missing draft clears only an unprepared send operation", async () => {

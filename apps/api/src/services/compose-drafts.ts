@@ -28,6 +28,7 @@ import {
   type GmailDraftPage,
 } from "@invook/gmail";
 
+import { composeOperationMessageId } from "./compose-operation-message-id";
 import type { GmailProviderAccess } from "./gmail-provider";
 
 export class GmailDraftWritePendingError extends Error {
@@ -114,10 +115,6 @@ function requestFingerprint(input: SaveComposeDraftInput): string {
     .digest("hex");
 }
 
-function operationMessageId(operationId: string): string {
-  return `invook-compose-${operationId}@invook.invalid`;
-}
-
 function providerResult(draft: GmailDraft): GmailDraftWriteResult {
   return {
     providerDraftId: draft.id,
@@ -168,7 +165,7 @@ async function recoverPendingWrite(
 ): Promise<GmailComposeDraftResponse> {
   const page = await dependencies.listDrafts(input.access.accessToken, {
     maxResults: 2,
-    query: `rfc822msgid:${operationMessageId(pending.operationId)}`,
+    query: `rfc822msgid:${composeOperationMessageId(pending.operationId)}`,
   });
   const result = draftPageResult(page);
   if (!result) throw new GmailDraftWritePendingError();
@@ -238,7 +235,7 @@ export async function saveComposeDraft(
     ...(replyContext
       ? { subject: replyContext.subject, replyTarget: replyContext }
       : {}),
-    messageId: operationMessageId(write.operationId),
+    messageId: composeOperationMessageId(write.operationId),
   });
   if (!raw) {
     await dependencies.abandonWrite({

@@ -10,6 +10,7 @@ import {
   abandonUnpreparedGmailDraftSend,
   beginGmailDraftWrite,
   completeGmailDraftWrite,
+  getLatestCompletedGmailDraftWriteOperationId,
   GmailDraftWriteConflictError,
   prepareGmailDraftSend,
 } from "./gmail-draft-writes";
@@ -90,6 +91,18 @@ test(
         GmailDraftWriteConflictError,
       );
 
+      assert.equal(
+        await getLatestCompletedGmailDraftWriteOperationId(
+          {
+            userId,
+            accountId,
+            providerDraftId: result.providerDraftId,
+          },
+          database,
+        ),
+        claimed.operationId,
+      );
+
       const sendInput = {
         ...input,
         operation: "send" as const,
@@ -115,6 +128,17 @@ test(
       await completeGmailDraftWrite(
         { operationId: sendClaimed.operationId, userId, result },
         database,
+      );
+      assert.equal(
+        await getLatestCompletedGmailDraftWriteOperationId(
+          {
+            userId,
+            accountId,
+            providerDraftId: result.providerDraftId,
+          },
+          database,
+        ),
+        claimed.operationId,
       );
 
       const unpreparedSendInput = {
