@@ -1,4 +1,4 @@
-import { and, eq, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 
 import {
   getDatabase,
@@ -283,6 +283,31 @@ export async function abandonPendingGmailDraftWrite(
         eq(gmailDraftWriteOperations.status, "pending"),
       ),
     );
+}
+
+export async function getLatestCompletedGmailDraftWriteOperationId(
+  input: {
+    userId: string;
+    accountId: string;
+    providerDraftId: string;
+  },
+  database: Database = getDatabase(),
+): Promise<string | null> {
+  const [row] = await database
+    .select({ id: gmailDraftWriteOperations.id })
+    .from(gmailDraftWriteOperations)
+    .where(
+      and(
+        eq(gmailDraftWriteOperations.userId, input.userId),
+        eq(gmailDraftWriteOperations.accountId, input.accountId),
+        eq(gmailDraftWriteOperations.providerDraftId, input.providerDraftId),
+        eq(gmailDraftWriteOperations.status, "complete"),
+        inArray(gmailDraftWriteOperations.operation, ["create", "update"]),
+      ),
+    )
+    .orderBy(desc(gmailDraftWriteOperations.completedAt))
+    .limit(1);
+  return row?.id ?? null;
 }
 
 export async function abandonUnpreparedGmailDraftSend(
