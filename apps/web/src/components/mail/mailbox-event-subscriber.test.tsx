@@ -342,6 +342,39 @@ test("the existing stream continues patching rows while the tab is hidden", asyn
   assert.equal(refreshCount, 0);
 });
 
+test("a live patch during the first uncached view read is not overwritten by that older page", async () => {
+  await renderMailbox();
+  await ready();
+  const pendingStarredPage = deferred<MailboxThreadPage>();
+  let starredReads = 0;
+  respond = (config) => {
+    if (config.url === "/v1/mailbox/threads") {
+      const params: unknown = config.params;
+      const isStarred = typeof params === "object" && params !== null
+        && "view" in params && params.view === "starred";
+      if (isStarred) {
+        starredReads += 1;
+        if (starredReads === 1) return pendingStarredPage.promise;
+        return page([thread(newThreadId, "Newly starred mail")]);
+      }
+    }
+    if (config.url === "/v1/mailbox/thread-updates") {
+      return { threads: [thread(newThreadId, "Newly starred mail")], missingThreadIds: [] };
+    }
+    return defaultResponse(config);
+  };
+  await renderMailbox({ view: "starred" });
+  assert.match(document.body.textContent ?? "", /Loading mail/);
+  assert.equal(useMailboxStore.getState().pagesByKey["all:starred"], undefined);
+  await emit("mailbox", historyEvent([newThreadId]));
+  assert.equal(useMailboxStore.getState().liveUpdateVersion > 0, true);
+  assert.equal(useMailboxStore.getState().pagesByKey["all:starred"], undefined);
+  await act(async () => pendingStarredPage.resolve(page([])));
+  assert.match(document.body.textContent ?? "", /Newly starred mail/);
+  assert.doesNotMatch(document.body.textContent ?? "", /No mail in this view/);
+  assert.equal(starredReads >= 2, true);
+});
+
 test("events received during recovery are reconciled after its snapshot and deduplicated", async () => {
   await renderMailbox();
   await ready();
