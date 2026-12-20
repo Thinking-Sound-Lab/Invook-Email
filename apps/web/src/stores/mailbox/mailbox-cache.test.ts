@@ -249,6 +249,29 @@ test("a new thread enters a partially loaded page only inside its window", () =>
   assert.deepEqual(outside.pagesByKey["all:all"]?.threadIds, ["a"]);
 });
 
+test("thread updates for a view that has not been loaded do not create a page", () => {
+  const inbox = createThread("a", "2026-09-05T10:00:00.000Z");
+  const starred = createThread("new", "2026-09-06T10:00:00.000Z", {
+    isStarred: true,
+  });
+  const result = applyMailboxThreadUpdates({
+    key: "all:starred",
+    missingThreadIds: [],
+    pagesByKey: {
+      "all:all": {
+        threadIds: ["a"],
+        olderCursor: null,
+        loadState: "idle",
+        isStale: false,
+      },
+    },
+    threads: [starred],
+    threadsById: createIndex([inbox]),
+  });
+  assert.equal(result.pagesByKey["all:starred"], undefined);
+  assert.equal(result.threadsById.new, undefined);
+});
+
 test("reconciling one view marks the other cached views stale", () => {
   const shared = createThread("a", "2026-09-05T10:00:00.000Z");
   const updated = createThread("a", "2026-09-06T10:00:00.000Z");

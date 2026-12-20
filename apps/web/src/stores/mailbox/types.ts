@@ -80,6 +80,12 @@ export interface MailboxState {
   shell: MailboxShell | null;
   /** Fences browser reads started before a canonical cache recovery. */
   recoveryVersion: number;
+  /**
+   * Fences first-page reads started before a live thread patch. Patches only
+   * mutate pages already in `pagesByKey`, so a view whose first GET is still in
+   * flight would otherwise hydrate that older snapshot as fresh.
+   */
+  liveUpdateVersion: number;
   recoveringPageKey: string | null;
   threadDetailState: MailboxThreadDetailState | null;
   threadsById: Record<string, MailboxThreadSummary>;

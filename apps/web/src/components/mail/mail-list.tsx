@@ -353,18 +353,31 @@ export function MailList({
     if (!page && initialPage) return;
     const requestController = new AbortController();
     void (async () => {
+      let liveUpdateVersion = useMailboxStore.getState().liveUpdateVersion;
       try {
-        const firstPage = await getMailboxThreadPage({
-          accountSelection,
-          view: currentView,
-          signal: requestController.signal,
-        });
-        if (
-          requestController.signal.aborted ||
-          useMailboxStore.getState().recoveryVersion !== recoveryVersion
-        ) return;
-        hydratePage({ key: pageKey, page: firstPage });
-        setFirstPageFailure(null);
+        while (!requestController.signal.aborted) {
+          const firstPage = await getMailboxThreadPage({
+            accountSelection,
+            view: currentView,
+            signal: requestController.signal,
+          });
+          if (
+            requestController.signal.aborted ||
+            useMailboxStore.getState().recoveryVersion !== recoveryVersion
+          ) return;
+          // Live patches skip views that have no page yet. A GET started
+          // before that patch is an older snapshot and must not hydrate as
+          // fresh; reread until the in-flight generation matches.
+          const nextLiveUpdateVersion =
+            useMailboxStore.getState().liveUpdateVersion;
+          if (nextLiveUpdateVersion !== liveUpdateVersion) {
+            liveUpdateVersion = nextLiveUpdateVersion;
+            continue;
+          }
+          hydratePage({ key: pageKey, page: firstPage });
+          setFirstPageFailure(null);
+          return;
+        }
       } catch (error: unknown) {
         if (axios.isCancel(error) || requestController.signal.aborted) return;
         setFirstPageFailure({ key: pageKey });
