@@ -81,6 +81,7 @@ import {
   ensureGmailWatch,
   renewGmailWatch,
 } from "./watch";
+import { failGmailActivityForReconnect } from "./workflow-failure";
 import { requiredString } from "../workflow-step-payload";
 
 /**
@@ -479,10 +480,7 @@ export async function catchUpGmailHistoryActivity(
         return { status: "disconnected" };
       }
       if (isGoogleReauthenticationRequired(error)) {
-        throw ApplicationFailure.nonRetryable(
-          "gmail_reconnect_required",
-          "GmailReconnectRequired",
-        );
+        await failGmailActivityForReconnect(input.accountId);
       }
       throw error;
     }

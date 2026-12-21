@@ -1,3 +1,6 @@
+import { ApplicationFailure } from "@temporalio/common";
+
+import { markGmailAccountReconnectRequired } from "@invook/database";
 import {
   GOOGLE_REAUTHENTICATION_REQUIRED_ERROR_CODE,
   isGoogleReauthenticationRequired,
@@ -8,6 +11,28 @@ export type GmailWorkflowFailure = {
   isReconnectRequired: boolean;
   persistedMessage: string;
 };
+
+/**
+ * Persists reconnect before the Activity fails so the account stops looking
+ * connected after Temporal records a non-retryable grant failure.
+ */
+export async function failGmailActivityForReconnect(
+  accountId: string,
+  options?: {
+    markReconnect?: typeof markGmailAccountReconnectRequired;
+  },
+): Promise<never> {
+  const markReconnect =
+    options?.markReconnect ?? markGmailAccountReconnectRequired;
+  await markReconnect({
+    accountId,
+    errorCode: GOOGLE_REAUTHENTICATION_REQUIRED_ERROR_CODE,
+  });
+  throw ApplicationFailure.nonRetryable(
+    "gmail_reconnect_required",
+    "GmailReconnectRequired",
+  );
+}
 
 export function classifyGmailWorkflowFailure(
   error: unknown,
