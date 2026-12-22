@@ -68,6 +68,7 @@ import {
 } from "../configuration";
 import { getMailSyncContext } from "./connection";
 import { syncGmailDraftResources } from "./drafts";
+import { runWithGmailSyncReconnect } from "./gmail-sync-reconnect";
 import {
   applyHistoryRange,
   catchUpGmailHistory,
@@ -97,50 +98,52 @@ export async function syncGmailThreadPageActivity(
   const active = await startMailSyncRun(input.runId, input.accountId);
   if (!active) return { status: "superseded" };
 
-  const { account, credential } = await getMailSyncContext(input.accountId);
-  if (account.userId !== input.userId) return { status: "superseded" };
-  if (input.pageNumber === 1) {
-    const run = await getMailSyncRunContext({
+  return runWithGmailSyncReconnect(input.accountId, async () => {
+    const { account, credential } = await getMailSyncContext(input.accountId);
+    if (account.userId !== input.userId) return { status: "superseded" };
+    if (input.pageNumber === 1) {
+      const run = await getMailSyncRunContext({
+        runId: input.runId,
+        accountId: account.id,
+      });
+      if (!run) return { status: "superseded" };
+      await ensureGmailWatch(account.id, credential.accessToken);
+      await setGmailReplicaState({
+        accountId: account.id,
+        state: run.runType === "repair" ? "repairing" : "snapshotting",
+      });
+    }
+
+    const page = await listGmailThreads(credential.accessToken, {
+      pageToken: input.pageToken ?? undefined,
+    });
+    if (
+      !Array.isArray(page.threads ?? []) ||
+      (page.threads ?? []).some(
+        (thread) => typeof thread.id !== "string" || !thread.id.trim(),
+      ) ||
+      (page.nextPageToken !== undefined &&
+        (typeof page.nextPageToken !== "string" || !page.nextPageToken.trim()))
+    ) {
+      throw new Error("Gmail returned an invalid thread page.");
+    }
+
+    const recorded = await recordMailSyncPage({
       runId: input.runId,
+      userId: account.userId,
       accountId: account.id,
+      pageNumber: input.pageNumber,
+      pageToken: input.pageToken,
+      nextPageToken: page.nextPageToken ?? null,
+      providerThreadIds: (page.threads ?? []).map((thread) => thread.id),
     });
-    if (!run) return { status: "superseded" };
-    await ensureGmailWatch(account.id, credential.accessToken);
-    await setGmailReplicaState({
-      accountId: account.id,
-      state: run.runType === "repair" ? "repairing" : "snapshotting",
-    });
-  }
-
-  const page = await listGmailThreads(credential.accessToken, {
-    pageToken: input.pageToken ?? undefined,
+    if (recorded.status === "superseded") return { status: "superseded" };
+    return {
+      status: "recorded",
+      nextPageToken: page.nextPageToken ?? null,
+      pendingThreadIds: recorded.pendingThreadIds,
+    };
   });
-  if (
-    !Array.isArray(page.threads ?? []) ||
-    (page.threads ?? []).some(
-      (thread) => typeof thread.id !== "string" || !thread.id.trim(),
-    ) ||
-    (page.nextPageToken !== undefined &&
-      (typeof page.nextPageToken !== "string" || !page.nextPageToken.trim()))
-  ) {
-    throw new Error("Gmail returned an invalid thread page.");
-  }
-
-  const recorded = await recordMailSyncPage({
-    runId: input.runId,
-    userId: account.userId,
-    accountId: account.id,
-    pageNumber: input.pageNumber,
-    pageToken: input.pageToken,
-    nextPageToken: page.nextPageToken ?? null,
-    providerThreadIds: (page.threads ?? []).map((thread) => thread.id),
-  });
-  if (recorded.status === "superseded") return { status: "superseded" };
-  return {
-    status: "recorded",
-    nextPageToken: page.nextPageToken ?? null,
-    pendingThreadIds: recorded.pendingThreadIds,
-  };
 }
 
 async function processInitialGmailThread(input: {
@@ -242,77 +245,79 @@ export async function ingestGmailThreadBatchActivity(
     return { status: "superseded" };
   }
 
-  const attempt = activityInfo().attempt;
-  const { account, credential } = await getMailSyncContext(input.accountId);
-  if (account.userId !== input.userId) return { status: "superseded" };
+  return runWithGmailSyncReconnect(input.accountId, async () => {
+    const attempt = activityInfo().attempt;
+    const { account, credential } = await getMailSyncContext(input.accountId);
+    if (account.userId !== input.userId) return { status: "superseded" };
 
-  const changedThreadIds: string[] = [];
-  const outcome = await processGmailThreadBatch({
-    providerThreadIds: input.providerThreadIds,
-    concurrency: gmailContentConcurrency,
-    processThread: async (providerThreadId) => {
-      const result = await processInitialGmailThread({
-        attempt,
-        runId: input.runId,
-        providerThreadId,
-        account,
-        credential,
-      });
-      if (result.threadId) changedThreadIds.push(result.threadId);
-    },
-  });
-  await recordMailboxMessageBatchRefresh({
-    userId: account.userId,
-    accountId: account.id,
-    threadIds: changedThreadIds,
-  });
+    const changedThreadIds: string[] = [];
+    const outcome = await processGmailThreadBatch({
+      providerThreadIds: input.providerThreadIds,
+      concurrency: gmailContentConcurrency,
+      processThread: async (providerThreadId) => {
+        const result = await processInitialGmailThread({
+          attempt,
+          runId: input.runId,
+          providerThreadId,
+          account,
+          credential,
+        });
+        if (result.threadId) changedThreadIds.push(result.threadId);
+      },
+    });
+    await recordMailboxMessageBatchRefresh({
+      userId: account.userId,
+      accountId: account.id,
+      threadIds: changedThreadIds,
+    });
 
-  if (outcome.failures.length > 0) {
-    const reconnectFailure = outcome.failures.find((failure) =>
-      isGoogleReauthenticationRequired(failure.error),
-    );
-    if (reconnectFailure) {
-      await failMailSyncThread({
-        runId: input.runId,
-        providerThreadId: reconnectFailure.providerThreadId,
-        attempt,
-        message: GOOGLE_REAUTHENTICATION_REQUIRED_ERROR_CODE,
-        terminal: true,
-        reconnectRequired: true,
-      });
-      throw ApplicationFailure.nonRetryable(
-        "gmail_reconnect_required",
-        "GmailReconnectRequired",
+    if (outcome.failures.length > 0) {
+      const reconnectFailure = outcome.failures.find((failure) =>
+        isGoogleReauthenticationRequired(failure.error),
       );
+      if (reconnectFailure) {
+        await failMailSyncThread({
+          runId: input.runId,
+          providerThreadId: reconnectFailure.providerThreadId,
+          attempt,
+          message: GOOGLE_REAUTHENTICATION_REQUIRED_ERROR_CODE,
+          terminal: true,
+          reconnectRequired: true,
+        });
+        throw ApplicationFailure.nonRetryable(
+          "gmail_reconnect_required",
+          "GmailReconnectRequired",
+        );
+      }
+      for (const failure of outcome.failures) {
+        await failMailSyncThread({
+          runId: input.runId,
+          providerThreadId: failure.providerThreadId,
+          attempt,
+          message:
+            failure.error instanceof Error
+              ? failure.error.message
+              : "Unknown worker failure",
+          terminal: false,
+          reconnectRequired: false,
+        });
+      }
+      throw outcome.failures[0]?.error ?? new Error("Gmail thread batch failed.");
     }
-    for (const failure of outcome.failures) {
-      await failMailSyncThread({
-        runId: input.runId,
-        providerThreadId: failure.providerThreadId,
-        attempt,
-        message:
-          failure.error instanceof Error
-            ? failure.error.message
-            : "Unknown worker failure",
-        terminal: false,
-        reconnectRequired: false,
-      });
-    }
-    throw outcome.failures[0]?.error ?? new Error("Gmail thread batch failed.");
-  }
 
-  // A thread can report no progress because the run lost ownership mid-batch, so
-  // confirm the run rather than inferring it from the per-thread outcomes.
-  if (
-    outcome.succeededThreadIds.length === 0 &&
-    !(await isActiveMailSyncRun({ runId: input.runId, accountId: input.accountId }))
-  ) {
-    return { status: "superseded" };
-  }
-  return {
-    status: "ingested",
-    ingestedThreadCount: outcome.succeededThreadIds.length,
-  };
+    // A thread can report no progress because the run lost ownership mid-batch, so
+    // confirm the run rather than inferring it from the per-thread outcomes.
+    if (
+      outcome.succeededThreadIds.length === 0 &&
+      !(await isActiveMailSyncRun({ runId: input.runId, accountId: input.accountId }))
+    ) {
+      return { status: "superseded" };
+    }
+    return {
+      status: "ingested",
+      ingestedThreadCount: outcome.succeededThreadIds.length,
+    };
+  });
 }
 
 export async function runGmailMessageRefresh(job: WorkflowStepJob) {
@@ -385,72 +390,74 @@ export async function finalizeGmailSyncActivity(
       accountId: input.accountId,
     });
     if (!run) return { status: "superseded" };
-    const { account, credential } = await getMailSyncContext(input.accountId);
-    if (account.userId !== input.userId) return { status: "superseded" };
-    await ensureGmailWatch(account.id, credential.accessToken);
-    const replayState = run.runType === "repair" ? "repairing" : "replaying";
-    await setGmailReplicaState({ accountId: account.id, state: replayState });
+    return runWithGmailSyncReconnect(input.accountId, async () => {
+      const { account, credential } = await getMailSyncContext(input.accountId);
+      if (account.userId !== input.userId) return { status: "superseded" };
+      await ensureGmailWatch(account.id, credential.accessToken);
+      const replayState = run.runType === "repair" ? "repairing" : "replaying";
+      await setGmailReplicaState({ accountId: account.id, state: replayState });
 
-    if (run.runType === "repair") {
-      const [providerMessageIds, storedMessageIds] = await Promise.all([
-        getMailSyncRunProviderMessageIds({
-          runId: input.runId,
-          accountId: account.id,
-        }),
-        getIndexedMessageIds(account.id),
-      ]);
-      const providerMessageIdSet = new Set(providerMessageIds);
-      for (const providerMessageId of storedMessageIds) {
-        if (providerMessageIdSet.has(providerMessageId)) continue;
-        await deleteIndexedMessage({
-          accountId: account.id,
-          providerMessageId,
-        });
+      if (run.runType === "repair") {
+        const [providerMessageIds, storedMessageIds] = await Promise.all([
+          getMailSyncRunProviderMessageIds({
+            runId: input.runId,
+            accountId: account.id,
+          }),
+          getIndexedMessageIds(account.id),
+        ]);
+        const providerMessageIdSet = new Set(providerMessageIds);
+        for (const providerMessageId of storedMessageIds) {
+          if (providerMessageIdSet.has(providerMessageId)) continue;
+          await deleteIndexedMessage({
+            accountId: account.id,
+            providerMessageId,
+          });
+        }
       }
-    }
 
-    let expectedCursor = replica.historyCursor ?? replica.initialHistoryId;
-    let startHistoryId = run.startingHistoryCursor;
-    let historyCursor = startHistoryId;
-    for (;;) {
-      const replay = await applyHistoryRange({
+      let expectedCursor = replica.historyCursor ?? replica.initialHistoryId;
+      let startHistoryId = run.startingHistoryCursor;
+      let historyCursor = startHistoryId;
+      for (;;) {
+        const replay = await applyHistoryRange({
+          accessToken: credential.accessToken,
+          userId: account.userId,
+          accountId: account.id,
+          accountEmail: account.email,
+          startHistoryId,
+          expectedCursor,
+          stateAfterApply: replayState,
+          ingestionMode: "initial",
+        });
+        if (!replay.applied) {
+          throw new Error("The Gmail history cursor changed during final replay.");
+        }
+        historyCursor = replay.historyId;
+        if (!replay.pendingHistoryCursor) break;
+        expectedCursor = historyCursor;
+        startHistoryId = historyCursor;
+      }
+
+      await syncGmailDraftResources({
         accessToken: credential.accessToken,
         userId: account.userId,
         accountId: account.id,
         accountEmail: account.email,
-        startHistoryId,
-        expectedCursor,
-        stateAfterApply: replayState,
         ingestionMode: "initial",
       });
-      if (!replay.applied) {
-        throw new Error("The Gmail history cursor changed during final replay.");
-      }
-      historyCursor = replay.historyId;
-      if (!replay.pendingHistoryCursor) break;
-      expectedCursor = historyCursor;
-      startHistoryId = historyCursor;
-    }
+      await markGmailReplicaReady({
+        userId: account.userId,
+        accountId: account.id,
+        historyCursor,
+      });
 
-    await syncGmailDraftResources({
-      accessToken: credential.accessToken,
-      userId: account.userId,
-      accountId: account.id,
-      accountEmail: account.email,
-      ingestionMode: "initial",
+      const completed = await completeMailSyncRun({
+        runId: input.runId,
+        finalHistoryCursor: historyCursor,
+      });
+      if (!completed) return { status: "superseded" };
+      return { status: "ready", historyCursor };
     });
-    await markGmailReplicaReady({
-      userId: account.userId,
-      accountId: account.id,
-      historyCursor,
-    });
-
-    const completed = await completeMailSyncRun({
-      runId: input.runId,
-      finalHistoryCursor: historyCursor,
-    });
-    if (!completed) return { status: "superseded" };
-    return { status: "ready", historyCursor };
   });
 }
 
