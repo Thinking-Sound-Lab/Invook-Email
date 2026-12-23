@@ -8,6 +8,7 @@ import {
   getGmailReplicaContext,
   getActiveRepairMailSyncRunContext,
   getStoredProviderMessageIds,
+  getStoredProviderThreadIds,
   createRepairMailSyncRun,
   type IndexedMessage,
 } from "@invook/database";
@@ -17,8 +18,10 @@ import {
   getGmailMessage,
   getGmailMessageState,
   getGmailProfile,
+  getGmailThread,
   GmailApiError,
   listGmailHistory,
+  type GmailFullMessage,
 } from "@invook/gmail";
 
 import { gmailContentConcurrency } from "./concurrency";
@@ -30,6 +33,7 @@ import {
   gmailHistoryCatchupDisposition,
   planGmailHistoryCatchup,
 } from "./history-catchup";
+import { planHistoryUpsertFetches } from "./history-upserts";
 
 import { getMailSyncContext } from "./connection";
 import { refreshAffectedGmailDraftResources } from "./drafts";
@@ -56,6 +60,7 @@ export async function applyHistoryRange(options: {
     string,
     {
       action: "upsert" | "labels" | "delete";
+      threadId: string;
       providerHistoryId: string | null;
       gmailLabels: ReturnType<typeof gmailSystemLabels> | null;
       isDraftRelated: boolean;
@@ -77,6 +82,7 @@ export async function applyHistoryRange(options: {
             current && actionPrecedence[current.action] > actionPrecedence[change.action]
               ? current.action
               : change.action,
+          threadId: change.threadId || current?.threadId || "",
           providerHistoryId: history.id ?? null,
           gmailLabels: change.providerLabelIds
             ? gmailSystemLabels(change.providerLabelIds)
@@ -143,9 +149,95 @@ export async function applyHistoryRange(options: {
     });
   }
 
+  const upserts = upsertIds.map((messageId) => {
+    const change = messageActions.get(messageId);
+    return {
+      messageId,
+      threadId: change?.threadId ?? "",
+    };
+  });
+  const storedProviderThreadIds = await getStoredProviderThreadIds({
+    accountId: options.accountId,
+    providerThreadIds: upserts.map((upsert) => upsert.threadId),
+  });
+  const upsertFetches = planHistoryUpsertFetches({
+    upserts,
+    storedProviderThreadIds,
+  });
+  const deletedMessageIdSet = new Set(
+    deletedMessageIds.map((deletion) => deletion.providerMessageId),
+  );
+  const indexHistoryMessage = async (gmailMessage: GmailFullMessage) =>
+    prepareMessage({
+      userId: options.userId,
+      accountId: options.accountId,
+      accountEmail: options.accountEmail,
+      message: await normalizeFullMessage(options.accessToken, gmailMessage),
+      ingestionMode: options.ingestionMode,
+      isLiveDelivery: options.isLiveDelivery,
+    });
+
   const messages: IndexedMessage[] = [];
-  for (let start = 0; start < upsertIds.length; start += gmailContentConcurrency) {
-    const batch = upsertIds.slice(start, start + gmailContentConcurrency);
+  const fetchedMessageIds = new Set<string>();
+  for (
+    let start = 0;
+    start < upsertFetches.fullThreadIds.length;
+    start += gmailContentConcurrency
+  ) {
+    const batch = upsertFetches.fullThreadIds.slice(
+      start,
+      start + gmailContentConcurrency,
+    );
+    const gmailThreads = await Promise.all(
+      batch.map(async (providerThreadId) => {
+        try {
+          return {
+            providerThreadId,
+            thread: await getGmailThread(options.accessToken, providerThreadId),
+          };
+        } catch (error) {
+          if (error instanceof GmailApiError && error.status === 404) {
+            return { providerThreadId, thread: null };
+          }
+          throw error;
+        }
+      }),
+    );
+    for (const gmailThread of gmailThreads) {
+      if (
+        !gmailThread.thread ||
+        gmailThread.thread.id !== gmailThread.providerThreadId ||
+        !Array.isArray(gmailThread.thread.messages) ||
+        gmailThread.thread.messages.length === 0
+      ) {
+        continue;
+      }
+      for (const gmailMessage of gmailThread.thread.messages) {
+        if (
+          !gmailMessage.id ||
+          deletedMessageIdSet.has(gmailMessage.id) ||
+          fetchedMessageIds.has(gmailMessage.id)
+        ) {
+          continue;
+        }
+        if (gmailMessage.threadId !== gmailThread.providerThreadId) {
+          throw new Error("Gmail returned a message for a different thread.");
+        }
+        fetchedMessageIds.add(gmailMessage.id);
+        messages.push(await indexHistoryMessage(gmailMessage));
+      }
+    }
+  }
+
+  const remainingMessageIds = upsertIds.filter(
+    (messageId) => !fetchedMessageIds.has(messageId),
+  );
+  for (
+    let start = 0;
+    start < remainingMessageIds.length;
+    start += gmailContentConcurrency
+  ) {
+    const batch = remainingMessageIds.slice(start, start + gmailContentConcurrency);
     const gmailMessages = await Promise.all(
       batch.map(async (messageId) => {
         try {
@@ -170,19 +262,8 @@ export async function applyHistoryRange(options: {
         });
         continue;
       }
-      messages.push(
-        await prepareMessage({
-          userId: options.userId,
-          accountId: options.accountId,
-          accountEmail: options.accountEmail,
-          message: await normalizeFullMessage(
-            options.accessToken,
-            gmailMessage.message,
-          ),
-          ingestionMode: options.ingestionMode,
-          isLiveDelivery: options.isLiveDelivery,
-        }),
-      );
+      fetchedMessageIds.add(gmailMessage.messageId);
+      messages.push(await indexHistoryMessage(gmailMessage.message));
     }
   }
 

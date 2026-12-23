@@ -193,6 +193,7 @@ test("history mapping retains only recognized Gmail system labels", () => {
     [
       {
         messageId: "message-id",
+        threadId: "thread-id",
         action: "labels",
         providerLabelIds: ["INBOX"],
         isDraftRelated: false,
