@@ -39,30 +39,35 @@ test("Gmail history exposes additions, label changes, and deletions", () => {
     [
       {
         messageId: "added",
+        threadId: "thread-1",
         action: "upsert",
         providerLabelIds: null,
         isDraftRelated: false,
       },
       {
         messageId: "starred",
+        threadId: "thread-2",
         action: "labels",
         providerLabelIds: ["STARRED"],
         isDraftRelated: false,
       },
       {
         messageId: "draft-message",
+        threadId: "thread-draft",
         action: "labels",
         providerLabelIds: ["DRAFT"],
         isDraftRelated: true,
       },
       {
         messageId: "archived",
+        threadId: "thread-3",
         action: "labels",
         providerLabelIds: null,
         isDraftRelated: false,
       },
       {
         messageId: "deleted",
+        threadId: "thread-4",
         action: "delete",
         providerLabelIds: null,
         isDraftRelated: false,

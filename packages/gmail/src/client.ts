@@ -77,6 +77,7 @@ export type GmailFullThread = GmailThreadReference & {
 
 export type GmailHistoryChange = {
   messageId: string;
+  threadId: string;
   action: "upsert" | "labels" | "delete";
   providerLabelIds: GmailSystemLabelId[] | null;
   isDraftRelated: boolean;
@@ -284,6 +285,7 @@ export function gmailHistoryChanges(
           : "labels";
     changes.set(message.id, {
       messageId: message.id,
+      threadId: message.threadId || existing?.threadId || "",
       action: nextAction,
       providerLabelIds: message.labelIds
         ? filterGmailSystemLabelIds(message.labelIds)

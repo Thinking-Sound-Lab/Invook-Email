@@ -1412,6 +1412,28 @@ export async function getStoredProviderMessageIds(
   return storedMessages.map((message) => message.providerMessageId);
 }
 
+export async function getStoredProviderThreadIds(
+  input: { accountId: string; providerThreadIds: string[] },
+  database: Database = getDatabase(),
+): Promise<string[]> {
+  const providerThreadIds = [
+    ...new Set(
+      input.providerThreadIds.filter((providerThreadId) => providerThreadId.trim()),
+    ),
+  ];
+  if (providerThreadIds.length === 0) return [];
+  const storedThreads = await database
+    .select({ providerThreadId: threads.providerThreadId })
+    .from(threads)
+    .where(
+      and(
+        eq(threads.accountId, input.accountId),
+        inArray(threads.providerThreadId, providerThreadIds),
+      ),
+    );
+  return storedThreads.map((thread) => thread.providerThreadId);
+}
+
 export async function replaceGmailMessageLabels(
   input: {
     userId: string;
