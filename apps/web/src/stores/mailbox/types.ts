@@ -93,6 +93,7 @@ export interface MailboxState {
   sidebarCounts: MailboxSidebarCounts | null;
   setShell: (shell: MailboxShell) => void;
   invalidateCaches: (input: { pageKey: string; openThreadId: string | null }) => void;
+  invalidateAccountPages: (accountId: string) => void;
   completeRecovery: (recoveryVersion: number) => void;
   startThreadDetailRead: (input: {
     threadId: string;

@@ -9,6 +9,7 @@ import {
   compareMailboxThreads,
   createMailboxPageKey,
   hydrateMailboxPageState,
+  mailboxPageKeyCoversAccount,
   sortMailboxThreadIds,
 } from "./mailbox-cache";
 import type { MailboxPageState } from "./types";
@@ -57,6 +58,17 @@ test("page keys separate account scope from view", () => {
     createMailboxPageKey({ accountSelection: "all", view: "all" }),
     createMailboxPageKey({ accountSelection: "account-1", view: "all" }),
   );
+});
+
+test("account coverage includes that account's views and All Mail", () => {
+  assert.equal(mailboxPageKeyCoversAccount("all:all", "account-1"), true);
+  assert.equal(mailboxPageKeyCoversAccount("all:starred", "account-1"), true);
+  assert.equal(mailboxPageKeyCoversAccount("account-1:all", "account-1"), true);
+  assert.equal(
+    mailboxPageKeyCoversAccount("account-1:label:label-1", "account-1"),
+    true,
+  );
+  assert.equal(mailboxPageKeyCoversAccount("account-2:all", "account-1"), false);
 });
 
 test("threads sort newest first with a stable identity tiebreak", () => {

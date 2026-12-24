@@ -33,12 +33,30 @@ test("a named thread change reconciles instead of refreshing the route", () => {
   assert.deepEqual(plan, { kind: "patch", threadIds: ["thread-1", "thread-2"] });
 });
 
-test("an event for another account is ignored while that account is scoped out", () => {
+test("an event for another account invalidates that account instead of patching the open view", () => {
   const plan = planMailboxEvent(historyApplied(["thread-1"]), {
     ...mailboxLocation,
     accountSelection: "account-2",
   });
-  assert.deepEqual(plan, { kind: "ignore" });
+  assert.deepEqual(plan, {
+    kind: "invalidateAccount",
+    accountId: "account-1",
+  });
+});
+
+test("a replica becoming ready for another account still invalidates that account's cache", () => {
+  const plan = planMailboxEvent(
+    {
+      accountId: "account-1",
+      createdAt: "2026-09-05T10:00:00.000Z",
+      changeType: "replica_ready",
+    },
+    { ...mailboxLocation, accountSelection: "account-2" },
+  );
+  assert.deepEqual(plan, {
+    kind: "invalidateAccount",
+    accountId: "account-1",
+  });
 });
 
 test("an event naming no thread is ignored", () => {
