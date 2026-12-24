@@ -9,7 +9,8 @@ export interface MailboxEventLocation {
 export type MailboxEventPlan =
   | { kind: "ignore" }
   | { kind: "recover" }
-  | { kind: "patch"; threadIds: string[] };
+  | { kind: "patch"; threadIds: string[] }
+  | { kind: "invalidateAccount"; accountId: string };
 
 function affectedThreadIds(event: MailboxChangeEvent): string[] {
   switch (event.changeType) {
@@ -42,7 +43,10 @@ export function planMailboxEvent(
     location.accountSelection !== "all" &&
     event.accountId !== location.accountSelection
   ) {
-    return { kind: "ignore" };
+    // Do not patch the open account's list with another mailbox's threads.
+    // The other account's cached pages (and All Mail) still have to be marked
+    // stale, or switching back shows mail that arrived or left while scoped out.
+    return { kind: "invalidateAccount", accountId: event.accountId };
   }
 
   switch (event.changeType) {

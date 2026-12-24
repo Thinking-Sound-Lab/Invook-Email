@@ -17,6 +17,19 @@ export function createMailboxPageKey({
   return `${accountSelection}:${view}`;
 }
 
+/**
+ * Cached pages that include mail from `accountId`: that account's own views
+ * and the aggregated `all` scope. A live event for this account cannot be
+ * applied to a different account's open view, but these pages are no longer
+ * trustworthy until the next server read.
+ */
+export function mailboxPageKeyCoversAccount(
+  pageKey: string,
+  accountId: string,
+): boolean {
+  return pageKey.startsWith("all:") || pageKey.startsWith(`${accountId}:`);
+}
+
 function sortTime(thread: MailboxThreadSummary): number {
   if (!thread.latestMessageAt) return 0;
   const timestamp = new Date(thread.latestMessageAt).getTime();

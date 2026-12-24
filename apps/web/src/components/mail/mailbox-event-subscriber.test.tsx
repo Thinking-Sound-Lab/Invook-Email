@@ -88,6 +88,7 @@ class TestIntersectionObserver implements IntersectionObserver {
 Object.defineProperty(globalThis, "IntersectionObserver", { value: TestIntersectionObserver, configurable: true });
 
 const accountId = "11111111-1111-4111-8111-111111111111";
+const otherAccountId = "55555555-5555-4555-8555-555555555555";
 const threadId = "22222222-2222-4222-8222-222222222222";
 const newThreadId = "33333333-3333-4333-8333-333333333333";
 const oldThreadId = "44444444-4444-4444-8444-444444444444";
@@ -97,6 +98,14 @@ const shell: MailboxShell = {
   accounts: [{
     id: accountId,
     email: "owner@example.com",
+    image: null,
+    status: "connected",
+    syncState: { mailSync: "complete" },
+    lastSyncedAt: "2026-10-10T01:00:00.000Z",
+    replica: { state: "ready", readyAt: "2026-10-10T01:00:00.000Z" },
+  }, {
+    id: otherAccountId,
+    email: "work@example.com",
     image: null,
     status: "connected",
     syncState: { mailSync: "complete" },
@@ -172,6 +181,7 @@ function ThreadProbe({ openThreadId }: { openThreadId: string }) {
 
 async function renderMailbox(input: {
   view?: "all" | "starred";
+  account?: string;
   openThreadId?: string;
   isStrictMode?: boolean;
   shouldRenderThreadReader?: boolean;
@@ -205,7 +215,8 @@ async function renderMailbox(input: {
   }
   const currentRoot = root;
   const view = input.view ?? "all";
-  const query = new URLSearchParams({ view });
+  const account = input.account ?? "all";
+  const query = new URLSearchParams({ view, account });
   if (input.openThreadId) query.set("thread", input.openThreadId);
   const mailbox = (
     <AppRouterContext.Provider value={router}>
@@ -215,9 +226,9 @@ async function renderMailbox(input: {
           <ShellProbe />
           {input.openThreadId
             ? input.shouldRenderThreadReader
-              ? <ThreadReader accountSelection="all" currentView={view} threadId={input.openThreadId} />
+              ? <ThreadReader accountSelection={account} currentView={view} threadId={input.openThreadId} />
               : <ThreadProbe openThreadId={input.openThreadId} />
-            : <MailList key={view} accountSelection="all" currentView={view} initialPage={view === "all" ? initialPage : null} />}
+            : <MailList key={`${account}:${view}`} accountSelection={account} currentView={view} initialPage={account === "all" && view === "all" ? initialPage : null} />}
         </MailShellProvider>
       </SearchParamsContext.Provider>
     </AppRouterContext.Provider>
@@ -707,6 +718,37 @@ test("expired sessions clear the mailbox cache and return to sign-in", async () 
   assert.deepEqual(useMailboxStore.getState().threadsById, {});
   assert.equal(useMailboxStore.getState().shell, null);
   assert.equal(currentStream().isClosed, true);
+});
+
+test("live mail for another account marks that account stale instead of patching the open view", async () => {
+  await renderMailbox({ account: otherAccountId });
+  await ready();
+  await act(async () => {
+    useMailboxStore.getState().hydratePage({
+      key: `${accountId}:all`,
+      page: page([thread(threadId, "Personal inbox mail")]),
+    });
+    useMailboxStore.getState().hydratePage({
+      key: `${otherAccountId}:all`,
+      page: page([thread(oldThreadId, "Work inbox mail")]),
+    });
+    useMailboxStore.getState().hydratePage({
+      key: "all:all",
+      page: page([thread(threadId, "Personal inbox mail")]),
+    });
+  });
+  const threadUpdatesBefore = requests.filter(
+    (request) => request.url === "/v1/mailbox/thread-updates",
+  ).length;
+  await emit("mailbox", historyEvent([newThreadId]));
+  const pages = useMailboxStore.getState().pagesByKey;
+  assert.equal(pages[`${accountId}:all`]?.isStale, true);
+  assert.equal(pages["all:all"]?.isStale, true);
+  assert.equal(pages[`${otherAccountId}:all`]?.isStale, false);
+  assert.equal(
+    requests.filter((request) => request.url === "/v1/mailbox/thread-updates").length,
+    threadUpdatesBefore,
+  );
 });
 
 test("loss of the mailbox shell takes precedence over an unrelated failed list read", async () => {

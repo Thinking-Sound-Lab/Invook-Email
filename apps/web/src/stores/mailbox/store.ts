@@ -6,6 +6,7 @@ import {
   appendMailboxPageState,
   applyMailboxThreadUpdates,
   hydrateMailboxPageState,
+  mailboxPageKeyCoversAccount,
   pruneMailboxThreads,
 } from "./mailbox-cache";
 import type { MailboxState, MailboxThreadDetailRead } from "./types";
@@ -77,6 +78,18 @@ export const useMailboxStore = create<MailboxState>()(
         set((state) => state.recoveryVersion === recoveryVersion
           ? { recoveringPageKey: null }
           : state),
+
+      invalidateAccountPages: (accountId) =>
+        set((state) => ({
+          pagesByKey: Object.fromEntries(
+            Object.entries(state.pagesByKey).map(([key, page]) => [
+              key,
+              mailboxPageKeyCoversAccount(key, accountId)
+                ? { ...page, isStale: true }
+                : page,
+            ]),
+          ),
+        })),
 
       startThreadDetailRead: ({ threadId, source }) => {
         const state = get();

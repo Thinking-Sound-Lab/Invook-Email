@@ -235,6 +235,25 @@ export function useMailboxEvents(): MailboxEventStreamStatus {
       if (!change) return;
       const plan = planMailboxEvent(change, locationRef.current);
       if (plan.kind === "recover") requestRecovery();
+      if (plan.kind === "invalidateAccount") {
+        useMailboxStore.getState().invalidateAccountPages(plan.accountId);
+        void (async () => {
+          try {
+            const [counts, nextShell] = await Promise.all([
+              getMailboxSidebarCounts(signal),
+              getMailboxShell(signal),
+            ]);
+            if (signal.aborted) return;
+            const store = useMailboxStore.getState();
+            store.setSidebarCounts(counts);
+            store.setShell(nextShell);
+          } catch (cause: unknown) {
+            if (signal.aborted || axios.isCancel(cause)) return;
+            // Cached pages for that account are already stale, so the next visit
+            // still refetches the list even if counts or shell stay briefly old.
+          }
+        })();
+      }
       if (plan.kind === "patch") {
         for (const changedThreadId of plan.threadIds) pendingThreadIds.add(changedThreadId);
         if (!isRecoveryHealthy && !isRunning) shouldRecover = true;
