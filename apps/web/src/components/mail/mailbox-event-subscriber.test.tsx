@@ -722,3 +722,70 @@ test("loss of the mailbox shell takes precedence over an unrelated failed list r
   assert.deepEqual(useMailboxStore.getState().threadsById, {});
   assert.equal(currentStream().isClosed, true);
 });
+
+test("opening a thread while older pages load does not leave pagination stuck", async () => {
+  await renderMailbox();
+  await ready();
+  await act(async () => {
+    useMailboxStore.getState().replacePage({
+      key: "all:all",
+      page: page([thread(threadId, "Previously stored mail")], "cursor-1"),
+    });
+  });
+  const pendingOlderPage = deferred<MailboxThreadPage>();
+  respond = (config) => {
+    if (config.url === "/v1/mailbox/threads") {
+      const params: unknown = config.params;
+      if (typeof params === "object" && params !== null && "cursor" in params) {
+        return pendingOlderPage.promise;
+      }
+    }
+    return defaultResponse(config);
+  };
+  const observer = observers.at(-1);
+  assert.ok(observer);
+  await act(async () => observer.intersect());
+  assert.equal(useMailboxStore.getState().pagesByKey["all:all"]?.loadState, "loading");
+  await renderMailbox({ openThreadId: threadId });
+  assert.equal(useMailboxStore.getState().pagesByKey["all:all"]?.loadState, "idle");
+  await renderMailbox();
+  assert.equal(useMailboxStore.getState().pagesByKey["all:all"]?.loadState, "idle");
+  assert.doesNotMatch(document.body.textContent ?? "", /Loading more mail/);
+});
+
+test("a live archive during an older-page read is not reinserted by that older snapshot", async () => {
+  await renderMailbox();
+  await ready();
+  await act(async () => {
+    useMailboxStore.getState().replacePage({
+      key: "all:all",
+      page: page([thread(threadId, "Previously stored mail")], "cursor-1"),
+    });
+  });
+  const pendingOlderPage = deferred<MailboxThreadPage>();
+  let olderReads = 0;
+  respond = (config) => {
+    if (config.url === "/v1/mailbox/threads") {
+      const params: unknown = config.params;
+      if (typeof params === "object" && params !== null && "cursor" in params) {
+        olderReads += 1;
+        if (olderReads === 1) return pendingOlderPage.promise;
+        return page([]);
+      }
+    }
+    if (config.url === "/v1/mailbox/thread-updates") {
+      return { threads: [], missingThreadIds: [oldThreadId] };
+    }
+    return defaultResponse(config);
+  };
+  const observer = observers.at(-1);
+  assert.ok(observer);
+  await act(async () => observer.intersect());
+  await emit("mailbox", historyEvent([oldThreadId]));
+  await act(async () => pendingOlderPage.resolve(
+    page([thread(oldThreadId, "Archived older mail")]),
+  ));
+  assert.doesNotMatch(document.body.textContent ?? "", /Archived older mail/);
+  assert.equal(useMailboxStore.getState().pagesByKey["all:all"]?.threadIds.includes(oldThreadId), false);
+  assert.equal(olderReads >= 2, true);
+});
