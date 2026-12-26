@@ -430,27 +430,53 @@ export function MailList({
     requestControllerRef.current = requestController;
     isLoadingRef.current = true;
     setPageLoadState({ key: pageKey, loadState: "loading" });
+    let liveUpdateVersion = useMailboxStore.getState().liveUpdateVersion;
+
+    const releaseLoad = (loadState: "idle" | "error"): void => {
+      if (requestControllerRef.current !== requestController) return;
+      requestControllerRef.current = null;
+      isLoadingRef.current = false;
+      setPageLoadState({ key: pageKey, loadState });
+    };
 
     try {
-      const nextPage = await getMailboxThreadPage({
-        accountSelection,
-        cursor: olderCursor,
-        view: currentView,
-        signal: requestController.signal,
-      });
-      if (
-        requestController.signal.aborted ||
-        useMailboxStore.getState().recoveryVersion !== recoveryVersion
-      ) return;
-      appendPage({ key: pageKey, page: nextPage });
-    } catch (error: unknown) {
-      if (axios.isCancel(error) || requestController.signal.aborted) return;
-      setPageLoadState({ key: pageKey, loadState: "error" });
-    } finally {
-      if (requestControllerRef.current === requestController) {
-        requestControllerRef.current = null;
-        isLoadingRef.current = false;
+      while (!requestController.signal.aborted) {
+        const nextPage = await getMailboxThreadPage({
+          accountSelection,
+          cursor: olderCursor,
+          view: currentView,
+          signal: requestController.signal,
+        });
+        if (
+          requestController.signal.aborted ||
+          useMailboxStore.getState().recoveryVersion !== recoveryVersion
+        ) {
+          releaseLoad("idle");
+          return;
+        }
+        // Live patches only mutate pages already in the cache. A later-page
+        // GET started before that patch can still include a thread the patch
+        // removed; reread until this generation matches.
+        const nextLiveUpdateVersion =
+          useMailboxStore.getState().liveUpdateVersion;
+        if (nextLiveUpdateVersion !== liveUpdateVersion) {
+          liveUpdateVersion = nextLiveUpdateVersion;
+          continue;
+        }
+        appendPage({ key: pageKey, page: nextPage });
+        if (requestControllerRef.current === requestController) {
+          requestControllerRef.current = null;
+          isLoadingRef.current = false;
+        }
+        return;
       }
+      releaseLoad("idle");
+    } catch (error: unknown) {
+      if (axios.isCancel(error) || requestController.signal.aborted) {
+        releaseLoad("idle");
+        return;
+      }
+      releaseLoad("error");
     }
   }, [
     accountSelection,

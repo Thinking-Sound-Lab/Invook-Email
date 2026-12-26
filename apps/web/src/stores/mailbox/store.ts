@@ -14,6 +14,7 @@ const initialState: Pick<
   MailboxState,
   | "shell"
   | "recoveryVersion"
+  | "liveUpdateVersion"
   | "recoveringPageKey"
   | "threadDetailState"
   | "threadsById"
@@ -23,6 +24,7 @@ const initialState: Pick<
 > = {
   shell: null,
   recoveryVersion: 0,
+  liveUpdateVersion: 0,
   recoveringPageKey: null,
   threadDetailState: null,
   threadsById: {},
@@ -171,15 +173,16 @@ export const useMailboxStore = create<MailboxState>()(
         }),
 
       applyThreadUpdates: ({ key, threads, missingThreadIds }) =>
-        set((state) =>
-          applyMailboxThreadUpdates({
+        set((state) => ({
+          liveUpdateVersion: state.liveUpdateVersion + 1,
+          ...applyMailboxThreadUpdates({
             key,
             missingThreadIds,
             pagesByKey: state.pagesByKey,
             threads,
             threadsById: state.threadsById,
           }),
-        ),
+        })),
 
       patchThread: ({ threadId, patch }) =>
         set((state) => {
