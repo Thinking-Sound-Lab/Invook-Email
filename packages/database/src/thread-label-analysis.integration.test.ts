@@ -16,6 +16,7 @@ import {
   failHistoricalThreadLabelScan,
   finalizeThreadLabelBatchSubmission,
   getActiveThreadLabelBatchSubmission,
+  historicalLabelScanReplicaNotReadyRetryDelayMs,
 } from "./historical-thread-label-batches";
 import {
   createLabelPreviewReceipt,
@@ -786,6 +787,98 @@ test(
         status: "skipped",
         nextScope: null,
       });
+    });
+  },
+);
+
+test(
+  "apply-to-past waits for a ready replica and still labels mail ingested after admission",
+  integrationOptions,
+  async () => {
+    await withContext(async (context) => {
+      const { database, accountId } = context;
+      await database
+        .update(gmailReplicaStates)
+        .set({ state: "snapshotting", readyAt: null })
+        .where(eq(gmailReplicaStates.accountId, accountId));
+      const request = await createHistoricalRequest(context, 90);
+      const lateSentAt = new Date(
+        request.scan.before.getTime() - 30 * DAY_MS,
+      );
+      const [lateThread] = await insertThreads(context, [
+        { sentAt: lateSentAt },
+      ]);
+      assert.ok(lateThread);
+      await database
+        .update(threads)
+        .set({ createdAt: new Date(request.scan.before.getTime() + 60_000) })
+        .where(eq(threads.id, lateThread.threadId));
+      assert.deepEqual(await claim(context, request.scan.id, openingScope), {
+        status: "skipped",
+        nextScope: {
+          retryAttempt: 0,
+          threadIds: null,
+          continuations: [],
+          retryDelayMs: historicalLabelScanReplicaNotReadyRetryDelayMs,
+        },
+      });
+      const [waiting] = await database
+        .select()
+        .from(historicalThreadLabelScans)
+        .where(eq(historicalThreadLabelScans.id, request.scan.id));
+      assert.equal(waiting?.status, "queued");
+      assert.equal(
+        (
+          await database
+            .select()
+            .from(threadLabelBatchSubmissions)
+            .where(
+              eq(
+                threadLabelBatchSubmissions.historicalScanId,
+                request.scan.id,
+              ),
+            )
+        ).length,
+        0,
+      );
+      await database
+        .update(gmailReplicaStates)
+        .set({ state: "ready", readyAt: new Date() })
+        .where(eq(gmailReplicaStates.accountId, accountId));
+      const batch = await claimBatch(
+        context,
+        request.scan.id,
+        openingScope,
+      );
+      assert.deepEqual(
+        batch.candidates.map((entry) => entry.threadId),
+        [lateThread.threadId],
+      );
+    });
+  },
+);
+
+test(
+  "apply-to-past fails instead of completing when the replica is unavailable",
+  integrationOptions,
+  async () => {
+    await withContext(async (context) => {
+      const { database, accountId } = context;
+      await database
+        .update(gmailReplicaStates)
+        .set({ state: "failed" })
+        .where(eq(gmailReplicaStates.accountId, accountId));
+      const request = await createHistoricalRequest(context, 90);
+      assert.deepEqual(await claim(context, request.scan.id, openingScope), {
+        status: "skipped",
+        nextScope: null,
+      });
+      const [failed] = await database
+        .select()
+        .from(historicalThreadLabelScans)
+        .where(eq(historicalThreadLabelScans.id, request.scan.id));
+      assert.equal(failed?.status, "failed");
+      assert.equal(failed?.lastError, "mailbox_replica_unavailable");
     });
   },
 );
