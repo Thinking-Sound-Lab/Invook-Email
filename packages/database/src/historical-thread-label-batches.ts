@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 
-import { and, asc, eq, gt, inArray, lte, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, sql } from "drizzle-orm";
 
 import {
   historicalLabelScanRetryLimit,
@@ -11,6 +11,7 @@ import { getDatabase, type Database, type DatabaseExecutor } from "./client";
 import { insertMailboxChange } from "./mailbox-change-events";
 import {
   connectedAccounts,
+  gmailReplicaStates,
   historicalThreadLabelScans,
   labels,
   threadLabelAssignments,
@@ -30,6 +31,16 @@ import type { WorkflowStepInput } from "./types";
 
 const REQUEST_LIMIT = 2_000;
 const PROVIDER_RETRY_BASE_DELAY_MS = 5 * 60 * 1_000;
+/** How long a scan waits when the replica is still filling the requested window. */
+export const historicalLabelScanReplicaNotReadyRetryDelayMs =
+  PROVIDER_RETRY_BASE_DELAY_MS;
+const replicaNotReadyStates = new Set([
+  "pending",
+  "snapshotting",
+  "replaying",
+  "repairing",
+]);
+const replicaUnavailableStates = new Set(["failed", "deleting"]);
 
 function providerRetryDelayMs(retryAttempt: number): number {
   return PROVIDER_RETRY_BASE_DELAY_MS * 2 ** retryAttempt;
@@ -336,6 +347,38 @@ export async function claimThreadLabelBatchSubmission(
         ),
       };
     }
+    const [replica] = await transaction
+      .select({ state: gmailReplicaStates.state })
+      .from(gmailReplicaStates)
+      .where(eq(gmailReplicaStates.accountId, scan.accountId))
+      .limit(1);
+    const replicaState = replica?.state ?? "pending";
+    if (replicaUnavailableStates.has(replicaState)) {
+      await transaction
+        .update(historicalThreadLabelScans)
+        .set({
+          status: "failed",
+          lastError: "mailbox_replica_unavailable",
+          completedAt: new Date(),
+          updatedAt: new Date(),
+        })
+        .where(eq(historicalThreadLabelScans.id, scan.id));
+      return { status: "skipped", nextScope: null };
+    }
+    // `threads.createdAt` is replica insert time. Completing (or paging by UUID)
+    // while snapshotting would skip mail ingested after admission, including
+    // the rest of an apply-to-past window. Wait until the replica is ready.
+    if (replicaNotReadyStates.has(replicaState)) {
+      return {
+        status: "skipped",
+        nextScope: {
+          retryAttempt: input.retryAttempt,
+          threadIds: input.threadIds ?? null,
+          continuations: input.continuations ?? [],
+          retryDelayMs: historicalLabelScanReplicaNotReadyRetryDelayMs,
+        },
+      };
+    }
     const rows = await transaction
       .select({
         threadId: threads.id,
@@ -351,7 +394,6 @@ export async function claimThreadLabelBatchSubmission(
         and(
           eq(threads.userId, scan.userId),
           eq(threads.accountId, scan.accountId),
-          lte(threads.createdAt, scan.before),
           recentInboxThreadCondition(scan.after, scan.before),
           // A user decision made after the request was admitted always wins,
           // including when it precedes a later page's candidate selection.
