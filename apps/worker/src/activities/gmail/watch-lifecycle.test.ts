@@ -23,6 +23,8 @@ import {
   workflowSteps,
 } from "@invook/database";
 
+import { GmailApiError } from "@invook/gmail";
+
 import {
   GmailConnectionInactiveError,
   renewGmailConnectionWatch,
@@ -410,6 +412,83 @@ test(
       release.resolve();
       await cleanup;
     }
+  },
+);
+
+test(
+  "revoked grant during stop-token refresh still deletes local data and the disconnected account",
+  { skip: !testDatabaseUrl },
+  async (t) => {
+    const { database, userA, first, disconnect } = await setup(t);
+    const threadId = uuidv4();
+    const messageId = uuidv4();
+    const objectKey = `${first.id}/messages/cleanup/attachments/0-checksum`;
+    await database.insert(threads).values({
+      id: threadId,
+      userId: userA,
+      accountId: first.id,
+      providerThreadId: "cleanup",
+    });
+    await database.insert(messages).values({
+      id: messageId,
+      threadId,
+      userId: userA,
+      accountId: first.id,
+      providerMessageId: "cleanup",
+      direction: "incoming",
+      sender: { raw: "sender@example.test", email: "sender@example.test" },
+      internalDate: new Date(),
+      sentAt: new Date(),
+    });
+    await database.insert(messageAttachments).values({
+      messageId,
+      userId: userA,
+      accountId: first.id,
+      filename: "cleanup.txt",
+      objectKey,
+    });
+    const cleanupInput = await disconnect(first.id, userA);
+    const deletedKeys: string[] = [];
+    await runGmailConnectionCleanup(cleanupInput, {
+      database,
+      encryptionKey,
+      getStopAccessToken: async () => {
+        throw new GmailApiError(
+          "Google token refresh failed with status 400.",
+          400,
+          "redacted",
+          {
+            path: "https://oauth2.googleapis.com/token",
+            code: "invalid_grant",
+          },
+        );
+      },
+      stopWatch: async () => {
+        assert.fail("stop must not run without an access token");
+      },
+      deleteObjects: async (objectKeys) => {
+        deletedKeys.push(...objectKeys);
+      },
+    });
+    assert.deepEqual(deletedKeys, [objectKey]);
+    assert.equal(
+      (
+        await database
+          .select()
+          .from(connectedAccounts)
+          .where(eq(connectedAccounts.id, first.id))
+      ).length,
+      0,
+    );
+    assert.equal(
+      (
+        await database
+          .select()
+          .from(messages)
+          .where(eq(messages.accountId, first.id))
+      ).length,
+      0,
+    );
   },
 );
 

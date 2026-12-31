@@ -113,16 +113,18 @@ export async function runGmailConnectionCleanup(
       if (!hasOtherConnections) {
         const account = await getWorkerAccount(input.accountId, transaction);
         if (account) {
-          const accessToken = dependencies.getStopAccessToken
-            ? await dependencies.getStopAccessToken(
-                input.accountId,
-                transaction,
-              )
-            : decryptGoogleCredential(
-                account.tokenCiphertext,
-                dependencies.encryptionKey,
-              ).accessToken;
           try {
+            // Token refresh and users.stop are best-effort. A revoked grant
+            // cannot succeed on retry and must not block local teardown.
+            const accessToken = dependencies.getStopAccessToken
+              ? await dependencies.getStopAccessToken(
+                  input.accountId,
+                  transaction,
+                )
+              : decryptGoogleCredential(
+                  account.tokenCiphertext,
+                  dependencies.encryptionKey,
+                ).accessToken;
             await (dependencies.stopWatch ?? stopGmailWatch)(accessToken);
           } catch (error) {
             if (
